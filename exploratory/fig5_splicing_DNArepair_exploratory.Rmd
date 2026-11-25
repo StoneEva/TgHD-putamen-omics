@@ -1,0 +1,931 @@
+---
+title: "fig5_splicing_DNArepair_exploratory"
+output: html_document
+---
+
+Data-question chunks parked from 08_figures/fig5_splicing_DNArepair.Rmd (decision D3).
+Nothing downstream reads anything produced here. The chunks are kept as they were
+written. They need the main script to have run once, because the ORA objects are
+read from the rds it saves.
+
+```{r setup, warning = TRUE, message = TRUE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE)
+
+## Shared configuration. Finds the project root and defines every folder.
+.config <- c("config.R", "../config.R", "../../config.R", "scripts_public/config.R")
+.config <- .config[file.exists(.config)][1]
+if (is.na(.config)) stop("config.R not found. Run from the project root or from scripts_public/.")
+source(.config)
+
+library(ComplexHeatmap)
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(AnnotationDbi)
+library(circlize)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(ggplot2)
+library(readxl)
+library(openxlsx)
+
+source(file.path(BASE_DIR, "scripts_public", "08_figures", "helpers", "_common_theme.R"))
+source(file.path(BASE_DIR, "scripts_public", "08_figures", "helpers", "dot_heatmap_aesthetics.R"))
+source(file.path(BASE_DIR, "scripts_public", "08_figures", "helpers", "gsea_dot_heatmap_utils.R"))
+source(file.path(BASE_DIR, "scripts_public", "08_figures", "helpers", "heatmap_save_utils.R"))
+source(file.path(BASE_DIR, "scripts_public", "08_figures", "helpers", "gene_symbol_dedup.R"))
+source(file.path(BASE_DIR, "scripts_public", "08_figures", "helpers", "pathway_redundancy_utils.R"))
+
+script_name <- "fig5_splicing_DNArepair"
+FIG5_OUTPUT <- file.path(FIG_DIR, "fig5_splicing_DNArepair", "output")
+FIG5_DATA   <- file.path(FIG_DIR, "fig5_splicing_DNArepair", "data")
+dir.create(FIG5_OUTPUT, showWarnings = FALSE, recursive = TRUE)
+dir.create(FIG5_DATA, showWarnings = FALSE, recursive = TRUE)
+
+# The rMATS significant events, read the same way as in the main script.
+SPLICING_EVENTS_XLSX  <- file.path(EXTERNAL_DIR, "splicing", "250523_all_significant_events_by_splice_type.xlsx")
+SPLICING_EVENTS_SHEET <- "All_Significant_Events"
+all_sig_events <- read_required(
+  SPLICING_EVENTS_XLSX,
+  producer = "the rMATS splicing pipeline (external input, see README)",
+  reader = function(path) {
+    sheets <- readxl::excel_sheets(path)
+    if (!SPLICING_EVENTS_SHEET %in% sheets) {
+      stop("Sheet '", SPLICING_EVENTS_SHEET, "' not found in ", basename(path),
+           ". Sheets present: ", paste(sheets, collapse = ", "), call. = FALSE)
+    }
+    readxl::read_excel(path, sheet = SPLICING_EVENTS_SHEET)
+  })
+names(all_sig_events) <- tolower(names(all_sig_events))
+all_sig_events <- all_sig_events %>%
+  dplyr::rename(dplyr::any_of(c(splice_type = "eventtype",
+                                gene_symbol = "genesymbol",
+                                deltapsi    = "incleveldifference")))
+stopifnot(all(c("comparison", "splice_type", "gene_symbol", "deltapsi") %in% names(all_sig_events)))
+
+# The ORA objects saved by the main script.
+ora <- read_required(file.path(FIG5_DATA, paste0("splicing_pathway_results_", script_name, ".rds")),
+                     producer = "08_figures/fig5_splicing_DNArepair.Rmd")
+go_8yo           <- ora$go_8yo
+go_4yo           <- ora$go_4yo
+go_progression   <- ora$go_progression
+kegg_8yo         <- ora$kegg_8yo
+kegg_progression <- ora$kegg_progression
+
+# The 8-year RNA-seq results for the modifier-gene check.
+results_8yo <- drop_duplicate_symbol_copies(
+  read_required(file.path(SAVED_OBJECTS, "results_8yo_annotated.rds"), producer = "01_rnaseq_DE/rnaseq_DE.Rmd"),
+  what = "results_8yo")
+```
+
+# 1. Splicing data diagnostic summary (original chunk fig5_splicing_diagnostic)
+
+```{r splicing_diagnostic}
+cat("=============================================================================\n")
+cat("SPLICING DATA DIAGNOSTIC SUMMARY\n")
+cat("=============================================================================\n\n")
+
+if (!is.null(all_sig_events)) {
+  
+  # =============================================================================
+  # Summary by comparison
+  # =============================================================================
+  
+  cat("=== EVENTS BY COMPARISON ===\n\n")
+  
+  if ("comparison" %in% names(all_sig_events)) {
+    comparison_summary <- all_sig_events %>%
+      dplyr::count(comparison, name = "n_events") %>%
+      dplyr::arrange(desc(n_events))
+    
+    for (i in 1:nrow(comparison_summary)) {
+      cat(sprintf("  %s: %d events\n", 
+                  comparison_summary$comparison[i], 
+                  comparison_summary$n_events[i]))
+    }
+  }
+  
+  # =============================================================================
+  # Summary by splice type
+  # =============================================================================
+  
+  cat("\n\n=== EVENTS BY SPLICE TYPE ===\n\n")
+  
+  if ("splice_type" %in% names(all_sig_events)) {
+    type_summary <- all_sig_events %>%
+      dplyr::count(splice_type, name = "n_events") %>%
+      dplyr::arrange(desc(n_events))
+    
+    for (i in 1:nrow(type_summary)) {
+      pct <- round(100 * type_summary$n_events[i] / sum(type_summary$n_events), 1)
+      cat(sprintf("  %s: %d events (%.1f%%)\n", 
+                  type_summary$splice_type[i], 
+                  type_summary$n_events[i],
+                  pct))
+    }
+  }
+  
+  # =============================================================================
+  # Cross-tabulation: Comparison × Splice Type
+  # =============================================================================
+  
+  cat("\n\n=== CROSS-TABULATION: COMPARISON × SPLICE TYPE ===\n\n")
+  
+  if ("comparison" %in% names(all_sig_events) && "splice_type" %in% names(all_sig_events)) {
+    cross_tab <- all_sig_events %>%
+      dplyr::count(comparison, splice_type) %>%
+      tidyr::pivot_wider(names_from = splice_type, values_from = n, values_fill = 0)
+    
+    print(cross_tab)
+  }
+  
+  # =============================================================================
+  # Direction summary (if available)
+  # =============================================================================
+  
+  cat("\n\n=== DIRECTION SUMMARY ===\n\n")
+  
+  if ("direction" %in% names(all_sig_events)) {
+    dir_summary <- all_sig_events %>%
+      dplyr::count(comparison, direction) %>%
+      tidyr::pivot_wider(names_from = direction, values_from = n, values_fill = 0)
+    
+    print(dir_summary)
+  } else if ("deltapsi" %in% names(all_sig_events)) {
+    # Calculate direction from deltaPSI
+    cat("(Calculating direction from deltaPSI)\n\n")
+    
+    all_sig_events <- all_sig_events %>%
+      dplyr::mutate(direction = ifelse(deltapsi > 0, "Up", "Down"))
+    
+    dir_summary <- all_sig_events %>%
+      dplyr::count(comparison, direction) %>%
+      tidyr::pivot_wider(names_from = direction, values_from = n, values_fill = 0)
+    
+    print(dir_summary)
+  } else {
+    cat("  Direction column not available and deltaPSI not found\n")
+  }
+  
+  # =============================================================================
+  # Gene coverage
+  # =============================================================================
+  
+  cat("\n\n=== GENE COVERAGE ===\n\n")
+  
+  gene_col <- intersect(c("gene_symbol", "genesymbol", "geneid"), names(all_sig_events))[1]
+  
+  if (!is.na(gene_col)) {
+    n_total <- nrow(all_sig_events)
+    n_with_symbol <- sum(!is.na(all_sig_events[[gene_col]]) & all_sig_events[[gene_col]] != "")
+    n_unique_genes <- n_distinct(all_sig_events[[gene_col]][!is.na(all_sig_events[[gene_col]])])
+    
+    cat(sprintf("  Total events: %d\n", n_total))
+    cat(sprintf("  Events with gene symbol: %d (%.1f%%)\n", n_with_symbol, 100*n_with_symbol/n_total))
+    cat(sprintf("  Unique genes affected: %d\n", n_unique_genes))
+    
+    # Top genes by event count
+    cat("\n  Top 10 genes by event count:\n")
+    top_genes <- all_sig_events %>%
+      dplyr::filter(!is.na(.data[[gene_col]]), .data[[gene_col]] != "") %>%
+      dplyr::count(.data[[gene_col]], name = "n_events") %>%
+      dplyr::arrange(desc(n_events)) %>%
+      dplyr::slice_head(n = 10)
+    
+    for (i in 1:nrow(top_genes)) {
+      cat(sprintf("    %d. %s: %d events\n", i, top_genes[[gene_col]][i], top_genes$n_events[i]))
+    }
+  }
+  
+  # =============================================================================
+  # ΔPSI distribution
+  # =============================================================================
+  
+  cat("\n\n=== ΔPSI DISTRIBUTION ===\n\n")
+  
+  if ("deltapsi" %in% names(all_sig_events)) {
+    psi_stats <- all_sig_events %>%
+      dplyr::summarise(
+        min = min(deltapsi, na.rm = TRUE),
+        q25 = quantile(deltapsi, 0.25, na.rm = TRUE),
+        median = median(deltapsi, na.rm = TRUE),
+        q75 = quantile(deltapsi, 0.75, na.rm = TRUE),
+        max = max(deltapsi, na.rm = TRUE),
+        mean = mean(deltapsi, na.rm = TRUE),
+        sd = sd(deltapsi, na.rm = TRUE)
+      )
+    
+    cat(sprintf("  Min: %.3f\n", psi_stats$min))
+    cat(sprintf("  Q25: %.3f\n", psi_stats$q25))
+    cat(sprintf("  Median: %.3f\n", psi_stats$median))
+    cat(sprintf("  Q75: %.3f\n", psi_stats$q75))
+    cat(sprintf("  Max: %.3f\n", psi_stats$max))
+    cat(sprintf("  Mean: %.3f (SD: %.3f)\n", psi_stats$mean, psi_stats$sd))
+    
+    # Events meeting common thresholds
+    cat("\n  Events meeting ΔPSI thresholds:\n")
+    thresholds <- c(0.05, 0.10, 0.15, 0.20)
+    for (thresh in thresholds) {
+      n_above <- sum(abs(all_sig_events$deltapsi) >= thresh, na.rm = TRUE)
+      pct <- round(100 * n_above / nrow(all_sig_events), 1)
+      cat(sprintf("    |ΔPSI| ≥ %.2f: %d events (%.1f%%)\n", thresh, n_above, pct))
+    }
+  }
+  
+} else {
+  cat("⚠ No splicing data available for diagnostics\n")
+  cat("  Please check file paths and ensure data files exist.\n")
+}
+
+cat("\n=============================================================================\n")
+cat("SPLICING DIAGNOSTIC COMPLETE\n")
+cat("=============================================================================\n")
+```
+
+# 2. GO and KEGG dot plots of the spliced genes (from chunk fig5_splicing_pathway_enrichment)
+
+```{r ora_dotplots}
+# --- GO BP Dot Plot for 8yo ---
+if (nrow(as.data.frame(go_8yo)) > 0) {
+  
+  p_go_8yo <- dotplot(go_8yo, showCategory = 20, color = "p.adjust",
+                       title = "GO Biological Process\nTG vs WT (8y) Spliced Genes") +
+    scale_color_gradient(low = "#5E3A87", high = "#D4C4E0", name = "padj") +
+    theme_minimal(base_size = 8) +
+    theme(
+      plot.title = element_text(face = "bold", size = 10, hjust = 0.5),
+      axis.text.y = element_text(size = 6.5, lineheight = 0.9),
+      axis.text.x = element_text(size = 7),
+      panel.border = element_rect(color = "grey70", fill = NA, linewidth = 0.4),
+      panel.grid.major.y = element_line(color = "grey90", linewidth = 0.15),
+      panel.grid.minor = element_blank(),
+      legend.position = "right",
+      legend.title = element_text(size = 7),
+      legend.text = element_text(size = 6)
+    )
+  
+  invisible(print(p_go_8yo))
+
+  ggsave(file.path(FIG5_OUTPUT, paste0("fig5_supp_GO_BP_8yo_splicing_", script_name, ".pdf")),
+         p_go_8yo, width = 7, height = 8)
+  ggsave(file.path(FIG5_OUTPUT, paste0("fig5_supp_GO_BP_8yo_splicing_", script_name, ".png")),
+         p_go_8yo, width = 7, height = 8, dpi = 300)
+  
+  cat("  ✓ Saved: GO BP dot plot (8yo)\n")
+}
+
+# --- GO BP Dot Plot for Progression ---
+if (nrow(as.data.frame(go_progression)) > 0) {
+  
+  p_go_prog <- dotplot(go_progression, showCategory = 20, color = "p.adjust",
+                        title = "GO Biological Process\nTG 8y vs 4y Spliced Genes") +
+    scale_color_gradient(low = "#5E3A87", high = "#D4C4E0", name = "padj") +
+    theme_minimal(base_size = 8) +
+    theme(
+      plot.title = element_text(face = "bold", size = 10, hjust = 0.5),
+      axis.text.y = element_text(size = 6.5, lineheight = 0.9),
+      axis.text.x = element_text(size = 7),
+      panel.border = element_rect(color = "grey70", fill = NA, linewidth = 0.4),
+      panel.grid.major.y = element_line(color = "grey90", linewidth = 0.15),
+      panel.grid.minor = element_blank(),
+      legend.position = "right",
+      legend.title = element_text(size = 7),
+      legend.text = element_text(size = 6)
+    )
+  
+  invisible(print(p_go_prog))
+
+  ggsave(file.path(FIG5_OUTPUT, paste0("fig5_supp_GO_BP_progression_splicing_", script_name, ".pdf")),
+         p_go_prog, width = 7, height = 8)
+  ggsave(file.path(FIG5_OUTPUT, paste0("fig5_supp_GO_BP_progression_splicing_", script_name, ".png")),
+         p_go_prog, width = 7, height = 8, dpi = 300)
+  
+  cat("  ✓ Saved: GO BP dot plot (progression)\n")
+}
+
+# --- KEGG Dot Plot for 8yo ---
+if (nrow(as.data.frame(kegg_8yo)) > 0) {
+  
+  p_kegg_8yo <- dotplot(kegg_8yo, showCategory = 20, color = "p.adjust",
+                         title = "KEGG Pathways\nTG vs WT (8y) Spliced Genes") +
+    scale_color_gradient(low = "#5E3A87", high = "#D4C4E0", name = "padj") +
+    theme_minimal(base_size = 8) +
+    theme(
+      plot.title = element_text(face = "bold", size = 10, hjust = 0.5),
+      axis.text.y = element_text(size = 6.5, lineheight = 0.9),
+      axis.text.x = element_text(size = 7),
+      panel.border = element_rect(color = "grey70", fill = NA, linewidth = 0.4),
+      panel.grid.major.y = element_line(color = "grey90", linewidth = 0.15),
+      panel.grid.minor = element_blank(),
+      legend.position = "right",
+      legend.title = element_text(size = 7),
+      legend.text = element_text(size = 6)
+    )
+  
+  invisible(print(p_kegg_8yo))
+
+  ggsave(file.path(FIG5_OUTPUT, paste0("fig5_supp_KEGG_8yo_splicing_", script_name, ".pdf")),
+         p_kegg_8yo, width = 7, height = 6)
+  ggsave(file.path(FIG5_OUTPUT, paste0("fig5_supp_KEGG_8yo_splicing_", script_name, ".png")),
+         p_kegg_8yo, width = 7, height = 6, dpi = 300)
+  
+  cat("  ✓ Saved: KEGG dot plot (8yo)\n")
+}
+```
+
+# 3. Combined GO:BP comparison, purple version (from chunk fig5_splicing_pathway_enrichment)
+
+```{r ora_combined_purple}
+# The templated version of this panel is Figure 7D, drawn by the main script.
+# Extract top terms from each comparison
+go_8yo_df <- as.data.frame(go_8yo) %>%
+  dplyr::slice_head(n = 15) %>%
+  dplyr::mutate(Comparison = "TG vs WT (8y)")
+
+go_prog_df <- as.data.frame(go_progression) %>%
+  dplyr::slice_head(n = 15) %>%
+  dplyr::mutate(Comparison = "TG 8y vs 4y")
+
+# Combine if both have results
+if (nrow(go_8yo_df) > 0 && nrow(go_prog_df) > 0) {
+
+  combined_go <- dplyr::bind_rows(go_8yo_df, go_prog_df) %>%
+    dplyr::mutate(
+      Description_short = Description %>%
+        stringr::str_remove("^Homo sapiens:\\s*") %>%
+        stringr::str_replace_all("_", " ") %>%
+        stringr::str_to_sentence(),
+        # 2026-10-04: str_trunc(50) was cutting names to "...compl..." in Fig. 7D,
+        # the labels are wrapped by dothm_clean_labels() in the templated panel instead
+      neg_log_padj = pmin(-log10(p.adjust + 1e-10), 10),
+      GeneRatio_num = sapply(strsplit(GeneRatio, "/"), function(x) as.numeric(x[1])/as.numeric(x[2])),
+      Plot_Column = factor(Comparison, levels = c("TG 8y vs 4y", "TG vs WT (8y)"))
+    )
+
+  # Order pathways by max significance across comparisons
+  pathway_ord <- combined_go %>%
+    dplyr::group_by(Description_short) %>%
+    dplyr::summarise(max_sig = max(neg_log_padj, na.rm = TRUE), .groups = "drop") %>%
+    dplyr::arrange(max_sig)
+
+  combined_go <- combined_go %>%
+    dplyr::mutate(Description_short = factor(Description_short, levels = pathway_ord$Description_short))
+
+  n_paths <- nrow(pathway_ord)
+
+  # Grid line data
+  grid_data_comb <- data.frame(
+    Description_short = factor(pathway_ord$Description_short, levels = pathway_ord$Description_short)
+  )
+
+  # Build plot (matching supp_pathway_splicing_heatmap style)
+  p_combined <- ggplot(combined_go, aes(x = Plot_Column, y = Description_short))
+
+  # Horizontal grid lines
+  p_combined <- p_combined + geom_segment(
+    data = grid_data_comb,
+    aes(x = 0.6, xend = 2.4, y = Description_short, yend = Description_short),
+    color = "grey85", linewidth = 0.15, inherit.aes = FALSE
+  )
+
+  # Significant dots (purple, size = count, alpha = significance)
+  p_combined <- p_combined + geom_point(
+    aes(size = Count, alpha = neg_log_padj),
+    color = "#6A4C93", shape = 16
+  )
+
+  # Alpha scale
+  p_combined <- p_combined + scale_alpha_continuous(
+    range = c(0.4, 1),
+    limits = c(1.3, 10),
+    name = expression(-log[10](padj)),
+    guide = guide_legend(
+      order = 2,
+      override.aes = list(color = "#6A4C93", size = 3)
+    )
+  )
+
+  # Size scale
+  p_combined <- p_combined + scale_size_continuous(
+    range = c(0.8, 3.5),
+    name = "Count",
+    guide = guide_legend(
+      order = 1,
+      title.position = "top",
+      override.aes = list(alpha = 1, color = "#6A4C93")
+    )
+  )
+
+  # X-axis: hide automatic labels, add manual headers
+  p_combined <- p_combined + scale_x_discrete(
+    expand = expansion(mult = c(0.15, 0.15)),
+    drop = FALSE
+  )
+  p_combined <- p_combined + scale_y_discrete(expand = expansion(mult = c(0.01, 0.02)))
+
+  # Manual column headers (two rows: comparison type + age)
+  header_y1 <- n_paths + 1.3
+  header_y2 <- n_paths + 0.7
+  p_combined <- p_combined +
+    annotate("text", x = 1, y = header_y1, label = "TG progr.",
+             size = 2.2, fontface = "bold") +
+    annotate("text", x = 1, y = header_y2, label = "8y vs 4y",
+             size = 2.0) +
+    annotate("text", x = 2, y = header_y1, label = "TG vs WT",
+             size = 2.2, fontface = "bold") +
+    annotate("text", x = 2, y = header_y2, label = "(8y)",
+             size = 2.0)
+
+  # Theme (matching heatmap)
+  p_combined <- p_combined +
+    labs(
+      title = "GO Biological Process Enrichment",
+      subtitle = "Differentially spliced genes",
+      x = NULL, y = NULL
+    ) +
+    theme_minimal(base_size = 8) +
+    theme(
+      plot.title = element_text(face = "bold", size = 9, hjust = 0.5),
+      plot.subtitle = element_text(size = 7, hjust = 0.5, color = "grey40"),
+      axis.text.x = element_blank(),
+      axis.text.y = element_text(size = 5.5, lineheight = 0.9, margin = margin(r = 1)),
+      axis.ticks = element_blank(),
+      panel.grid = element_blank(),
+      panel.border = element_rect(color = "grey70", fill = NA, linewidth = 0.4),
+      legend.position = "right",
+      legend.box = "vertical",
+      legend.title = element_text(size = 6),
+      legend.text = element_text(size = 5),
+      legend.key.size = unit(0.25, "cm"),
+      legend.margin = margin(l = 2),
+      plot.margin = margin(t = 14, r = 5, b = 5, l = 2)
+    ) +
+    coord_cartesian(clip = "off",
+                    xlim = c(0.5, 2.5),
+                    ylim = c(0.5, n_paths + 2.0))
+
+  invisible(print(p_combined))
+
+  plot_h <- max(4, 2 + n_paths * 0.15)
+  ggsave(file.path(FIG5_OUTPUT, paste0("fig5_supp_GO_combined_splicing_", script_name, ".pdf")),
+         p_combined, width = 3.5, height = plot_h)
+  ggsave(file.path(FIG5_OUTPUT, paste0("fig5_supp_GO_combined_splicing_", script_name, ".png")),
+         p_combined, width = 3.5, height = plot_h, dpi = 300, bg = "white")
+
+  cat("  ✓ Saved: Combined GO comparison plot\n")
+}
+```
+
+# 4. Combined splicing pathway heatmap (original chunk fig5_supp_splicing_pathway_heatmap)
+
+```{r supp_splicing_pathway_heatmap}
+cat("=============================================================================\n")
+cat("COMBINED SPLICING PATHWAY HEATMAP (GSEA STYLE AESTHETICS)\n")
+cat("=============================================================================\n\n")
+
+# =============================================================================
+# PART 1: Extract and score pathways
+# =============================================================================
+
+cat("PART 1: Extracting and scoring pathways...\n\n")
+
+# Extract GO results
+go_4yo_df <- as.data.frame(go_4yo) %>%
+  dplyr::mutate(
+    Database = "GO_BP",
+    neg_log_padj = -log10(p.adjust + 1e-10)
+  )
+
+go_8yo_df <- as.data.frame(go_8yo) %>%
+dplyr::mutate(
+    Database = "GO_BP",
+    neg_log_padj = -log10(p.adjust + 1e-10)
+  )
+
+# Extract KEGG results
+kegg_8yo_df <- as.data.frame(kegg_8yo) %>%
+  dplyr::mutate(
+    Database = "KEGG",
+    neg_log_padj = -log10(p.adjust + 1e-10),
+    Description = Description %>%
+      stringr::str_remove(" - Homo sapiens \\(human\\)")
+  )
+
+cat("  GO BP 4yo:", nrow(go_4yo_df), "pathways\n")
+cat("  GO BP 8yo:", nrow(go_8yo_df), "pathways\n")
+cat("  KEGG 8yo:", nrow(kegg_8yo_df), "pathways\n")
+
+# =============================================================================
+# PART 2: Create scoring system
+# =============================================================================
+
+cat("\nPART 2: Creating composite score...\n\n")
+
+create_score <- function(df) {
+  df %>%
+    dplyr::mutate(
+      count_component = sqrt(Count),
+      sig_component = neg_log_padj,
+      composite_score = count_component * sig_component
+    )
+}
+
+go_4yo_scored <- create_score(go_4yo_df)
+go_8yo_scored <- create_score(go_8yo_df)
+kegg_8yo_scored <- create_score(kegg_8yo_df)
+
+# =============================================================================
+# PART 3: Select pathways for display
+# =============================================================================
+
+cat("PART 3: Selecting pathways...\n\n")
+
+# All GO from 4yo (max 10)
+go_4yo_selected <- go_4yo_scored %>%
+  dplyr::arrange(desc(composite_score)) %>%
+  dplyr::slice_head(n = 10) %>%
+  dplyr::mutate(Source = "GO_4yo")
+
+cat("  GO 4yo selected:", nrow(go_4yo_selected), "\n")
+
+# Top 15 GO from 8yo (excluding any already in 4yo)
+go_8yo_selected <- go_8yo_scored %>%
+  dplyr::filter(!ID %in% go_4yo_selected$ID) %>%
+  dplyr::arrange(desc(composite_score)) %>%
+  dplyr::slice_head(n = 15) %>%
+  dplyr::mutate(Source = "GO_8yo")
+
+cat("  GO 8yo selected:", nrow(go_8yo_selected), "\n")
+
+# Top 10 KEGG from 8yo
+kegg_selected <- kegg_8yo_scored %>%
+  dplyr::arrange(desc(composite_score)) %>%
+  dplyr::slice_head(n = 10) %>%
+  dplyr::mutate(Source = "KEGG_8yo")
+
+cat("  KEGG 8yo selected:", nrow(kegg_selected), "\n")
+
+# =============================================================================
+# PART 4: Combine and create unique names
+# =============================================================================
+
+cat("\nPART 4: Building combined dataset with unique names...\n\n")
+
+selected_pathways <- dplyr::bind_rows(
+  go_4yo_selected %>% dplyr::select(ID, Description, Count, p.adjust, neg_log_padj, Database, Source, composite_score),
+  go_8yo_selected %>% dplyr::select(ID, Description, Count, p.adjust, neg_log_padj, Database, Source, composite_score),
+  kegg_selected %>% dplyr::select(ID, Description, Count, p.adjust, neg_log_padj, Database, Source, composite_score)
+) %>%
+  dplyr::mutate(
+    # Clean names (matching GSEA style)
+    Pathway_Name_Clean = Description %>%
+      stringr::str_remove("^Homo sapiens:\\s*") %>%
+      stringr::str_remove("^HALLMARK_") %>%
+      stringr::str_replace_all("_", " ") %>%
+      stringr::str_to_sentence() %>%
+      stringr::str_trunc(50, ellipsis = "..."),
+    # Database short code
+    DB_short = case_when(
+      Database == "GO_BP" ~ "GO",
+      Database == "KEGG" ~ "KEGG",
+      TRUE ~ substr(Database, 1, 4)
+    )
+  ) %>%
+  # Handle duplicates (add [DB] suffix if needed)
+  dplyr::group_by(Pathway_Name_Clean) %>%
+  dplyr::mutate(n_dups = n()) %>%
+  dplyr::ungroup() %>%
+  dplyr::mutate(
+    Pathway_Name_Clean = if_else(
+      n_dups > 1,
+      paste0(Pathway_Name_Clean, " [", DB_short, "]"),
+      Pathway_Name_Clean
+    )
+  ) %>%
+  dplyr::select(-n_dups, -DB_short)
+
+cat("  Total pathways selected:", nrow(selected_pathways), "\n")
+cat("  Unique names:", n_distinct(selected_pathways$Pathway_Name_Clean), "\n")
+
+# =============================================================================
+# PART 5: Build complete grid for both comparisons
+# =============================================================================
+
+cat("\nPART 5: Creating complete data grid...\n\n")
+
+# Get data for both comparisons
+go_4yo_all <- go_4yo_scored %>%
+  dplyr::filter(ID %in% selected_pathways$ID) %>%
+  dplyr::select(ID, Count, p.adjust, neg_log_padj) %>%
+  dplyr::mutate(Comparison = "4yo")
+
+go_8yo_all <- go_8yo_scored %>%
+  dplyr::filter(ID %in% selected_pathways$ID) %>%
+  dplyr::select(ID, Count, p.adjust, neg_log_padj) %>%
+  dplyr::mutate(Comparison = "8yo")
+
+kegg_8yo_all <- kegg_8yo_scored %>%
+  dplyr::filter(ID %in% selected_pathways$ID) %>%
+  dplyr::select(ID, Count, p.adjust, neg_log_padj) %>%
+  dplyr::mutate(Comparison = "8yo")
+
+comparison_data <- dplyr::bind_rows(go_4yo_all, go_8yo_all, kegg_8yo_all)
+
+# Pathway info
+pathway_info <- selected_pathways %>%
+  dplyr::select(ID, Pathway_Name_Clean, Database, Source, composite_score) %>%
+  dplyr::distinct()
+
+# Create complete grid
+complete_grid <- tidyr::expand_grid(
+  ID = pathway_info$ID,
+  Comparison = c("4yo", "8yo")
+) %>%
+  dplyr::left_join(pathway_info, by = "ID") %>%
+  dplyr::left_join(comparison_data, by = c("ID", "Comparison")) %>%
+  dplyr::mutate(
+    Significant = !is.na(p.adjust) & p.adjust < 0.05,
+    neg_log_padj = ifelse(is.na(neg_log_padj), 0, neg_log_padj),
+    neg_log_padj = pmin(neg_log_padj, 10),  # Cap at 10 for visualization
+    Count = ifelse(is.na(Count), 0, Count),
+    Plot_Column = factor(Comparison, levels = c("4yo", "8yo"))
+  )
+
+# =============================================================================
+# PART 6: Order pathways by database block, then by score
+# =============================================================================
+
+cat("PART 6: Ordering pathways...\n\n")
+
+# Order: GO first, KEGG last; within each by composite score
+database_order <- c("GO_BP", "KEGG")
+
+pathway_order_df <- pathway_info %>%
+  dplyr::mutate(Database = factor(Database, levels = database_order)) %>%
+  dplyr::arrange(Database, desc(composite_score)) %>%
+  dplyr::mutate(Plot_Order = row_number())
+
+# Apply order to complete grid
+complete_grid <- complete_grid %>%
+  dplyr::mutate(
+    Pathway_Name_Clean = factor(Pathway_Name_Clean, 
+                                 levels = rev(pathway_order_df$Pathway_Name_Clean))
+  )
+
+n_pathways <- nrow(pathway_order_df)
+cat("  Final pathway count:", n_pathways, "\n")
+cat("    GO:", sum(pathway_order_df$Database == "GO_BP"), "\n")
+cat("    KEGG:", sum(pathway_order_df$Database == "KEGG"), "\n")
+
+# =============================================================================
+# PART 7: Create dot heatmap (GSEA style)
+# =============================================================================
+
+cat("\nPART 7: Creating dot heatmap (GSEA style aesthetics)...\n\n")
+
+# Prepare data splits
+sig_data <- complete_grid %>% dplyr::filter(Significant)
+nonsig_data <- complete_grid %>% dplyr::filter(!Significant & Count > 0)
+
+# Grid line data
+grid_data <- data.frame(
+  Pathway_Name_Clean = factor(pathway_order_df$Pathway_Name_Clean,
+                               levels = rev(pathway_order_df$Pathway_Name_Clean)),
+  Database = pathway_order_df$Database
+)
+
+# Database strip data
+strip_data <- pathway_order_df %>%
+  dplyr::mutate(
+    Pathway_Name_Clean = factor(Pathway_Name_Clean, 
+                                 levels = rev(pathway_order_df$Pathway_Name_Clean)),
+    DB_label = ifelse(Database == "GO_BP", "GO", "KEGG")
+  )
+
+# Database colors
+db_colors <- c(
+  "GO_BP" = "#56B4E9",
+  "KEGG" = "#E69F00"
+)
+
+# Purple gradient for enrichment (no direction)
+purple_colors <- c("#D4C4E0", "#9A7BB5", "#5E3A87")
+
+# --- Build plot ---
+p <- ggplot(complete_grid, aes(x = Plot_Column, y = Pathway_Name_Clean))
+
+# Horizontal grid lines (matching GSEA style)
+p <- p + geom_segment(
+  data = grid_data,
+  aes(x = 0.6, xend = 2.4, y = Pathway_Name_Clean, yend = Pathway_Name_Clean),
+  color = "grey85", linewidth = 0.15,
+  inherit.aes = FALSE
+)
+
+# Non-significant dots (small, grey)
+if (nrow(nonsig_data) > 0) {
+  p <- p + geom_point(
+    data = nonsig_data,
+    color = "grey80", size = 1, shape = 16
+  )
+}
+
+# Significant dots (purple gradient, size = count, alpha = significance)
+if (nrow(sig_data) > 0) {
+  p <- p + geom_point(
+    data = sig_data,
+    aes(size = Count, alpha = neg_log_padj),
+    color = "#6A4C93",  # Mid-purple
+    shape = 16
+  )
+}
+
+# Alpha scale - legend on right side
+p <- p + scale_alpha_continuous(
+  range = c(0.4, 1),
+  limits = c(1.3, 10),
+  name = expression(-log[10](padj)),
+  guide = guide_legend(
+    order = 2,
+    override.aes = list(color = "#6A4C93", size = 3)
+  )
+)
+
+# Size scale (matching GSEA style)
+max_count <- max(sig_data$Count, na.rm = TRUE)
+p <- p + scale_size_continuous(
+  range = c(0.8, 3.5),
+  limits = c(0, max_count),
+  name = "Count",
+  guide = guide_legend(
+    title.position = "top",
+    override.aes = list(alpha = 1, color = "#6A4C93")
+  )
+)
+
+# X-axis: REMOVE automatic labels (will add manual headers)
+p <- p + scale_x_discrete(
+  expand = expansion(mult = c(0.15, 0.15)),
+  drop = FALSE
+)
+
+# Y-axis tighter
+p <- p + scale_y_discrete(expand = expansion(mult = c(0.01, 0.02)))
+
+# Database color strip on right (matching GSEA style)
+p <- p + geom_tile(
+  data = strip_data,
+  aes(x = 2.52, y = Pathway_Name_Clean, fill = Database),
+  width = 0.06, height = 1.0,
+  inherit.aes = FALSE
+) +
+scale_fill_manual(
+  values = db_colors,
+  name = "Database",
+  labels = c("GO_BP" = "GO", "KEGG" = "KEGG"),
+  guide = guide_legend(order = 3)
+)
+
+# --- MANUAL HEADER (GSEA style) ---
+header_y1 <- n_pathways + 1.0
+
+p <- p + 
+  annotate("text", x = 1, y = header_y1, label = "4y",
+           size = 3, fontface = "bold") +
+  annotate("text", x = 2, y = header_y1, label = "8y",
+           size = 3, fontface = "bold")
+
+# --- Theme (GSEA style) ---
+p <- p + 
+  labs(
+    title = "Pathway Enrichment\nDifferentially Spliced Genes",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_minimal(base_size = 8) +
+  theme(
+    plot.title = element_text(face = "bold", size = 9, hjust = 0.5),
+    axis.text.x = element_blank(),
+    axis.text.y = element_text(size = 5.5, lineheight = 0.9, margin = margin(r = 1)),
+    axis.ticks = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    panel.border = element_rect(color = "grey70", fill = NA, linewidth = 0.4),
+    legend.position = "right",
+    legend.box = "vertical",
+    legend.title = element_text(size = 6),
+    legend.text = element_text(size = 5),
+    legend.key.size = unit(0.25, "cm"),
+    legend.margin = margin(l = 2),
+    plot.margin = margin(t = 14, r = 5, b = 5, l = 2)
+  ) +
+  coord_cartesian(clip = "off",
+                  xlim = c(0.5, 2.6),
+                  ylim = c(0.5, n_pathways + 1.5))
+
+invisible(print(p))
+
+# =============================================================================
+# PART 8: Save outputs
+# =============================================================================
+
+cat("\nPART 8: Saving outputs...\n\n")
+
+plot_height <- max(5, 2 + n_pathways * 0.13)
+plot_width <- 3.5
+
+ggsave(file.path(FIG5_OUTPUT, paste0("fig5_supp_pathway_splicing_heatmap_", script_name, ".pdf")),
+       p, width = plot_width, height = plot_height)
+ggsave(file.path(FIG5_OUTPUT, paste0("fig5_supp_pathway_splicing_heatmap_", script_name, ".png")),
+       p, width = plot_width, height = plot_height, dpi = 300, bg = "white")
+
+cat("✓ Saved: fig5_supp_pathway_splicing_heatmap\n")
+
+# Export data
+pathway_export <- complete_grid %>%
+  dplyr::select(ID, Pathway_Name_Clean, Database, Comparison, Count, p.adjust, neg_log_padj, Significant) %>%
+  dplyr::arrange(Database, desc(Significant), p.adjust)
+
+write.csv(pathway_export,
+          file.path(FIG5_DATA, paste0("splicing_pathway_heatmap_data_", script_name, ".csv")),
+          row.names = FALSE)
+
+cat("✓ Exported pathway data CSV\n")
+
+cat("\n=============================================================================\n")
+cat("COMBINED SPLICING PATHWAY HEATMAP COMPLETE\n")
+cat("=============================================================================\n")
+```
+
+# 5. HD somatic expansion modifier genes (original chunk fig5_hd_modifiers)
+
+```{r hd_modifiers}
+cat("=============================================================================\n")
+cat("HD SOMATIC EXPANSION MODIFIER GENES\n")
+cat("=============================================================================\n\n")
+
+# =============================================================================
+# Core HD somatic expansion modifier genes (from Handsaker et al. 2025, GWAS)
+# =============================================================================
+
+hd_modifier_genes <- list(
+  # Mismatch repair (MMR) - primary drivers
+  MMR_core = c("MSH3", "MSH2", "MLH1", "PMS1", "PMS2", "MLH3"),
+
+  # FAN1 - independent modifier
+  FAN1 = c("FAN1"),
+
+  # DNA ligase
+  Ligase = c("LIG1"),
+
+  # Extended MMR-associated
+  MMR_extended = c("MSH6", "EXO1", "PCNA", "RFC1", "RFC2", "RFC3", "RFC4", "RFC5")
+)
+
+# Flatten to single vector
+all_hd_modifiers <- unique(unlist(hd_modifier_genes))
+
+cat("HD somatic expansion modifier genes (from literature):\n\n")
+cat("  MMR core:", paste(hd_modifier_genes$MMR_core, collapse = ", "), "\n")
+cat("  FAN1:", paste(hd_modifier_genes$FAN1, collapse = ", "), "\n")
+cat("  Ligase:", paste(hd_modifier_genes$Ligase, collapse = ", "), "\n")
+cat("  MMR extended:", paste(hd_modifier_genes$MMR_extended, collapse = ", "), "\n")
+cat("\n  Total:", length(all_hd_modifiers), "genes\n")
+
+# =============================================================================
+# Check expression in our data
+# =============================================================================
+
+cat("\n\n=== EXPRESSION CHECK IN RNA-SEQ DATA ===\n\n")
+
+if (!is.null(results_8yo)) {
+  modifier_in_data <- results_8yo %>%
+    dplyr::filter(gene_symbol %in% all_hd_modifiers) %>%
+    dplyr::select(gene_symbol, log2FoldChange, padj, baseMean) %>%
+    dplyr::arrange(padj)
+
+  cat("Found", nrow(modifier_in_data), "of", length(all_hd_modifiers), "modifier genes in 8yo data:\n\n")
+
+  for (i in 1:nrow(modifier_in_data)) {
+    row <- modifier_in_data[i, ]
+    sig_marker <- ifelse(!is.na(row$padj) && row$padj < 0.05, "***",
+                         ifelse(!is.na(row$padj) && row$padj < 0.1, "*", ""))
+    cat(sprintf("  %s: log2FC=%.3f, padj=%.4f, baseMean=%.1f %s\n",
+                row$gene_symbol, row$log2FoldChange,
+                ifelse(is.na(row$padj), NA, row$padj),
+                row$baseMean, sig_marker))
+  }
+
+  # Missing genes
+  missing <- setdiff(all_hd_modifiers, modifier_in_data$gene_symbol)
+  if (length(missing) > 0) {
+    cat("\n  Missing from data:", paste(missing, collapse = ", "), "\n")
+  }
+}
+
+cat("\n=============================================================================\n")
+cat("HD MODIFIER GENES CHECK COMPLETE\n")
+cat("=============================================================================\n")
+invisible(NULL)
+```

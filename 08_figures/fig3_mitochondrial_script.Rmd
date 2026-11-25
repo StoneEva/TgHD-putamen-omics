@@ -1,0 +1,1124 @@
+---
+title: "fig3_mitochondrial_script"
+output: html_document
+---
+
+Manuscript Figure 5 (mitochondrial energy metabolism) and Supplementary Figures S9,
+S10, S11 and S13. The script letters (A to E) are the working names of the panels,
+the manuscript letters are given with each chunk.
+
+Main panels, written to the working folder and to FIG_MANU_MAIN.
+
+- Fig 5A, `fig3_A2_mito_KEGG_GOBP_fig3_mitochondrial_clustered` (chunk panel_A_clustered)
+- Fig 5C, `fig3_C_OXPHOS_complex_GSEA_v2_fig3_mitochondrial` (chunk panel_C_oxphos_complex_gsea)
+- Fig 5D, `fig3_D_mito_regulatory_fig3_mitochondrial` (chunk panel_D_mito_regulatory)
+
+Supplementary panels, written to the working folder, where the compile script reads them.
+
+- S9, `fig3_A1_mito_all_databases_fig3_mitochondrial_clustered` (chunk panel_A_mito_gsea, the non-redundant version since 2026-11-25; the plain panel is still written)
+- S10, `fig3_A3_mito_MitoCarta_fig3_mitochondrial` (chunk panel_A_mito_gsea)
+- S11, `fig3_B_OXPHOS_MitoCarta_fig3_mitochondrial` (chunk panel_B_oxphos_genes)
+- S13, `fig3_E1_glycolysis_fig3_mitochondrial` and `fig3_E2_calcium_fig3_mitochondrial`
+  (chunk panel_E_glycolysis_calcium)
+
+By-products kept on record: the clustered all-database panel
+(`fig3_A1_mito_all_databases_fig3_mitochondrial_clustered`), the complex summary bar
+plot (`fig3_C_complex_summary_bar_fig3_mitochondrial`), the two gene-list CSVs in the
+data folder and the Fig 5A redundancy table. The poster chunk and the slim twins live
+in poster/poster_chunks_fig3_mitochondrial_script.Rmd.
+
+# 1. Setup
+
+```{r setup, warning = TRUE, message = TRUE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE,
+                      fig.width = 10, fig.height = 8)
+script_name <- "fig3_mitochondrial"
+
+## Shared configuration. Finds the project root and defines every folder.
+.config <- c("config.R", "../config.R", "../../config.R", "scripts_public/config.R")
+.config <- .config[file.exists(.config)][1]
+if (is.na(.config)) stop("config.R not found. Run from the project root or from scripts_public/.")
+source(.config)
+
+# Packages. Bioconductor first, then the tidyverse. ComplexHeatmap attaches grid
+# (gpar, unit, grid.text). circlize gives colorRamp2.
+library(ComplexHeatmap)
+library(circlize)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(ggplot2)
+library(scales)
+library(readxl)
+
+# Helpers, in the order their headers require.
+.helpers <- file.path(BASE_DIR, "scripts_public", "08_figures", "helpers")
+source(file.path(.helpers, "_common_theme.R"))
+source(file.path(.helpers, "dot_heatmap_aesthetics.R"))
+source(file.path(.helpers, "gsea_dot_heatmap_utils.R"))
+source(file.path(.helpers, "heatmap_save_utils.R"))
+source(file.path(.helpers, "gene_symbol_dedup.R"))
+source(file.path(.helpers, "pathway_redundancy_utils.R"))
+
+# Output folders of this figure.
+FIG3_DIR    <- file.path(FIG_DIR, "fig3_mitochondrial")
+FIG3_DATA   <- file.path(FIG3_DIR, "data")
+FIG3_OUTPUT <- file.path(FIG3_DIR, "output")
+dir.create(FIG3_DATA, showWarnings = FALSE, recursive = TRUE)
+dir.create(FIG3_OUTPUT, showWarnings = FALSE, recursive = TRUE)
+
+# Protein-significance boost, the same value in every GSEA dot heatmap of the
+# manuscript. Added to a pathway's count of significant columns during the top-N
+# selection inside create_gsea_dot_heatmap(), so a pathway with a significant
+# proteome column keeps a row instead of being crowded out by the RNA-dominated
+# ranking. 0 restores the plain ranking.
+protein_boost_gsea <- 4
+
+# Dataset and comparison to display column. The same four comparisons feed every
+# GSEA dot heatmap in this script. Dataset_Comparison is lower-cased before the
+# lookup because the extended-GSEA rows carry a capitalised Dataset string (see the
+# next chunk) while the standard rows are lower case.
+pub_mapping <- c(
+  "rnaseq_4yo"       = "RNA_4yo",
+  "prot_agenorm_4yo" = "Prot_4yo",
+  "rnaseq_8yo"       = "RNA_8yo",
+  "prot_agenorm_old" = "Prot_8yo"
+)
+to_plot_columns <- function(df) {
+  df %>%
+    dplyr::mutate(Dataset_Comparison_lower = tolower(Dataset_Comparison)) %>%
+    dplyr::filter(Dataset_Comparison_lower %in% names(pub_mapping)) %>%
+    dplyr::mutate(
+      Plot_Column = pub_mapping[Dataset_Comparison_lower],
+      Plot_Column = factor(Plot_Column, levels = c("RNA_4yo", "Prot_4yo", "RNA_8yo", "Prot_8yo")),
+      Significant = p.adjust < 0.05
+    )
+}
+```
+
+# 2. GSEA table (gsea_annotated)
+
+One long table with one row per pathway and comparison, from the standard GSEA master
+(KEGG, GO, Reactome, pig and human) and the extended flat table (Hallmark,
+WikiPathways, MitoCarta), joined to the pathway metadata for Master_Theme.
+
+```{r build_gsea_annotated}
+# ---- 2.1 Inputs ----
+gsea_master_standard <- read_required(file.path(GSEA_DIR, "GSEA_master_results.rds"),
+                                      producer = "04_gsea/gsea_main.Rmd")
+# EXTENDED_GSEA_FLAT is the shipped copy of the manuscript run (README section 4.6).
+gsea_extended_flat <- read_required(EXTENDED_GSEA_FLAT)
+pathway_metadata <- read_required(PATHWAY_META_RDS,
+                                  producer = "05_pathway_metadata/pathway_metadata.Rmd")
+if (nrow(gsea_extended_flat) == 0) stop("The extended GSEA flat table has no rows: ", EXTENDED_GSEA_FLAT)
+
+# ---- 2.2 One gseaResult to a data frame ----
+extract_gsea_df <- function(gsea_result, dataset, comparison, database, organism) {
+  if (is.null(gsea_result)) return(NULL)
+  as.data.frame(gsea_result) %>%
+    mutate(
+      Dataset = dataset,
+      Comparison = comparison,
+      Database = database,
+      Organism = organism
+    ) %>%
+    select(
+      Pathway_ID = ID,
+      Pathway_Name = Description,
+      Dataset, Comparison, Database, Organism,
+      NES, pvalue, p.adjust, setSize,
+      everything()
+    )
+}
+
+# ---- 2.3 Standard GSEA to long format ----
+# The five slots of the master in this fixed order. gsea_annotated keeps the row
+# order of the extraction and the top-N selection of Fig 5A breaks ties by row
+# order, so the order is part of the result.
+gsea_slots <- list(
+  list(slot = "kegg_pig",   database = "KEGG",     organism = "pig",   go = FALSE),
+  list(slot = "kegg_human", database = "KEGG",     organism = "human", go = FALSE),
+  list(slot = "go_pig",     database = "GO",       organism = "pig",   go = TRUE),
+  list(slot = "go_human",   database = "GO",       organism = "human", go = TRUE),
+  list(slot = "reactome",   database = "Reactome", organism = "human", go = FALSE)
+)
+
+all_gsea_results <- list()
+n_empty_leaves <- 0L
+for (s in gsea_slots) {
+  slot_data <- gsea_master_standard[[s$slot]]
+  if (is.null(slot_data)) {
+    stop("GSEA master has no '", s$slot, "' slot. It is written by 04_gsea/gsea_main.Rmd.")
+  }
+  for (dataset in names(slot_data)) {
+    for (comparison in names(slot_data[[dataset]])) {
+      leaf <- slot_data[[dataset]][[comparison]]
+      # GO leaves hold a GO_BP and a GO_CC result, the others are one result
+      parts <- if (s$go) list(GO_BP = leaf$GO_BP, GO_CC = leaf$GO_CC) else setNames(list(leaf), s$database)
+      for (db in names(parts)) {
+        if (is.null(parts[[db]])) {
+          warning(sprintf("GSEA master: %s / %s / %s / %s is NULL, nothing extracted",
+                          s$slot, dataset, comparison, db))
+          next
+        }
+        df <- extract_gsea_df(parts[[db]], dataset, comparison, db, s$organism)
+        if (nrow(df) == 0) { n_empty_leaves <- n_empty_leaves + 1L; next }
+        all_gsea_results[[length(all_gsea_results) + 1]] <- df
+      }
+    }
+  }
+}
+message(sprintf("Standard GSEA: %d result tables extracted, %d empty", length(all_gsea_results), n_empty_leaves))
+
+# ---- 2.4 Extended GSEA (Hallmark, WikiPathways, MitoCarta) ----
+# The flat table carries Omics = "RNA" / "Prot" and Normalization = "agenorm" /
+# "normall" (04_gsea/rebuild_extended_gsea_master_v21.R). The two "Protein" tests
+# below were written for an older vocabulary and never match, so every proteomics
+# row takes the last branch and gets Dataset = "Prot_agenorm" or "Prot_normall".
+# The panels are not affected, they match Dataset_Comparison after tolower()
+# (to_plot_columns in the setup chunk). Data_Type below reads "Prot_agenorm" for
+# these rows instead of "Proteomics". Kept as it is, the values are printed.
+gsea_extended_standardized <- gsea_extended_flat %>%
+  mutate(
+    Pathway_ID = ID,
+    Pathway_Name = Description,
+    Dataset = case_when(
+      Omics == "RNA" ~ "rnaseq",
+      Omics == "Protein" & Normalization == "normall" ~ "prot_normall",
+      Omics == "Protein" & Normalization == "age_norm" ~ "prot_agenorm",
+      TRUE ~ paste0(Omics, "_", Normalization)
+    ),
+    Organism = "human"
+  ) %>%
+  select(
+    Pathway_ID, Pathway_Name,
+    Dataset, Comparison, Database, Organism,
+    NES, pvalue, p.adjust, setSize,
+    everything()
+  ) %>%
+  select(-any_of(c("ID", "Description", "Omics", "Normalization")))
+
+message(sprintf("Extended GSEA: %d rows, Dataset values %s", nrow(gsea_extended_standardized),
+                paste(unique(gsea_extended_standardized$Dataset), collapse = ", ")))
+all_gsea_results[[length(all_gsea_results) + 1]] <- gsea_extended_standardized
+
+# ---- 2.5 Combine and join the pathway metadata ----
+gsea_long <- bind_rows(all_gsea_results)
+
+metadata_for_merge <- pathway_metadata %>%
+  select(Pathway_ID, Organism, Master_Theme, HD_Relevant,
+         any_of(c("BRITE_Level_1", "BRITE_Level_2", "N_Datasets_Tested")))
+
+# Joined on Pathway_ID AND Organism, as fig2, fig4 and fig5 do (decision D7,
+# 2026-11-25). The metadata holds a pig and a human row for every GO term, so a
+# join on Pathway_ID alone duplicated every GO row of gsea_long, which doubled the
+# GO count in the top-N rankings and defeated the GO ancestor pruning of the
+# clustered panels (its one-row test, pathway_redundancy_utils.R). The submitted
+# Fig 5A, S9 and S13 were made with the single-key join. The row count must not
+# change here.
+gsea_annotated <- gsea_long %>%
+  left_join(metadata_for_merge, by = c("Pathway_ID", "Organism"))
+stopifnot("the metadata join changed the row count" = nrow(gsea_annotated) == nrow(gsea_long))
+message(sprintf("Combined GSEA %d rows, after the metadata join %d rows", nrow(gsea_long), nrow(gsea_annotated)))
+
+n_unmatched <- sum(is.na(gsea_annotated$Master_Theme))
+if (n_unmatched > 0) {
+  message(n_unmatched, " rows without a Master_Theme, assigned to 'Other'")
+  gsea_annotated <- gsea_annotated %>%
+    mutate(
+      Master_Theme = ifelse(is.na(Master_Theme), "Other", Master_Theme),
+      HD_Relevant = ifelse(is.na(HD_Relevant), FALSE, HD_Relevant)
+    )
+}
+
+# ---- 2.6 Analysis columns ----
+gsea_annotated <- gsea_annotated %>%
+  mutate(
+    Significant = p.adjust < 0.05,
+    Sig_Level = case_when(
+      p.adjust < 0.001 ~ "***",
+      p.adjust < 0.01 ~ "**",
+      p.adjust < 0.05 ~ "*",
+      TRUE ~ ""
+    ),
+    Direction = case_when(
+      NES > 0 ~ "Up",
+      NES < 0 ~ "Down",
+      TRUE ~ "Neutral"
+    ),
+    Dataset_Comparison = paste(Dataset, Comparison, sep = "_"),
+    Age_Group = case_when(
+      Comparison %in% c("4yo", "young") ~ "Young_4yo",
+      Comparison %in% c("8yo", "old") ~ "Old_8yo",
+      TRUE ~ Comparison
+    ),
+    Data_Type = case_when(
+      Dataset == "rnaseq" ~ "RNA-seq",
+      Dataset %in% c("prot_normall", "prot_agenorm") ~ "Proteomics",
+      TRUE ~ Dataset
+    ),
+    DB_Type = case_when(
+      Database %in% c("KEGG", "GO_BP", "GO_CC", "Reactome") ~ "Standard",
+      Database %in% c("Hallmark", "WikiPathways", "MitoCarta") ~ "Extended",
+      TRUE ~ "Unknown"
+    ),
+    Is_Core_Comparison = Comparison %in% c("4yo", "8yo", "old")
+  )
+
+# ---- 2.7 Summary ----
+mito_check <- gsea_annotated %>%
+  filter(Master_Theme == "Mitochondrial_Energy", Organism == "human")
+message(sprintf("gsea_annotated: %d rows, %d pathways, %d significant (FDR < 0.05). Mitochondrial_Energy human rows %d, %d significant",
+                nrow(gsea_annotated), n_distinct(gsea_annotated$Pathway_ID), sum(gsea_annotated$Significant),
+                nrow(mito_check), sum(mito_check$Significant)))
+print(as.data.frame(dplyr::count(gsea_annotated, Database)))
+print(as.data.frame(dplyr::count(filter(gsea_annotated, Is_Core_Comparison), Dataset_Comparison)))
+```
+
+# 3. Panel A, mitochondrial pathway GSEA (S9, S10 and the input of Fig 5A)
+
+```{r panel_A_mito_gsea}
+# Human-ortholog rows of the Mitochondrial_Energy theme, four display columns.
+mito_data_all <- gsea_annotated %>%
+  dplyr::filter(
+    Master_Theme == "Mitochondrial_Energy",
+    Organism == "human"
+  ) %>%
+  to_plot_columns()
+message(sprintf("Mitochondrial_Energy: %d rows from %s", nrow(mito_data_all),
+                paste(unique(mito_data_all$Database), collapse = ", ")))
+
+# ---- A1, every database except MitoCarta (S9) ----
+# 64 pathways are protein-significant, so max_pathways is 65 and the boost gives each
+# of them a row rather than filling 50 slots with protein hits only.
+mito_all_db <- mito_data_all %>% dplyr::filter(Database != "MitoCarta")
+
+p_A1 <- create_gsea_dot_heatmap(
+  mito_all_db,
+  title = "Mitochondrial Energy",
+  subtitle = NULL,
+  max_pathways = 65,
+  show_db_strip = TRUE,
+  show_db_legend = TRUE,
+  protein_boost = protein_boost_gsea
+)
+d <- dothm_dims(nlevels(p_A1$data$Pathway_Name_Clean), 4,
+                labels = levels(p_A1$data$Pathway_Name_Clean))
+save_panel(p_A1, paste0("fig3_A1_mito_all_databases_", script_name), dirs = FIG3_OUTPUT,
+           width = d$width, height = d$height)
+print(p_A1)
+
+# ---- A2 input, KEGG and GO:BP only ----
+# Drawn as the clustered panel in the next chunk (Fig 5A).
+mito_kegg_gobp <- mito_data_all %>% dplyr::filter(Database %in% c("KEGG", "GO_BP"))
+
+# ---- A3, MitoCarta only (S10) ----
+mito_mitocarta <- mito_data_all %>% dplyr::filter(Database == "MitoCarta")
+if (nrow(mito_mitocarta) == 0) {
+  stop("No MitoCarta rows in the Mitochondrial_Energy theme. Check EXTENDED_GSEA_FLAT and the pathway metadata.")
+}
+p_A3 <- create_gsea_dot_heatmap(
+  mito_mitocarta,
+  title = "Mitochondrial Energy",
+  subtitle = NULL,
+  max_pathways = 25,
+  show_db_strip = FALSE,
+  clean_prefix = "^MITOCARTA_",
+  protein_boost = protein_boost_gsea
+)
+d <- dothm_dims(nlevels(p_A3$data$Pathway_Name_Clean), 4,
+                labels = levels(p_A3$data$Pathway_Name_Clean))
+save_panel(p_A3, paste0("fig3_A3_mito_MitoCarta_", script_name), dirs = FIG3_OUTPUT,
+           width = d$width, height = d$height)
+print(p_A3)
+```
+
+# 4. Fig 5A, clustered KEGG and GO:BP panel
+
+Redundancy reduction (GO ancestor pruning and identical-gene-set de-duplication) on
+the same data and ranking as the plain panels. The all-database twin is a by-product
+kept on record.
+
+```{r panel_A_clustered}
+gene_sets <- pr_gene_sets_cached(BASE_DIR)
+
+res_A1 <- pr_dot_heatmap_clustered(
+  mito_all_db, gene_sets,
+  title = "Mitochondrial Energy", subtitle = NULL,
+  max_pathways = 65, show_db_strip = TRUE, show_db_legend = TRUE,
+  protein_boost = protein_boost_gsea)
+pr_save_clustered(res_A1, paste0("fig3_A1_mito_all_databases_", script_name),
+                  dirs = FIG3_OUTPUT)
+
+res_A2 <- pr_dot_heatmap_clustered(
+  mito_kegg_gobp, gene_sets,
+  title = "Mitochondria", subtitle = NULL,
+  max_pathways = 25, show_db_strip = TRUE, show_db_legend = TRUE,
+  protein_boost = protein_boost_gsea)
+pr_save_clustered(res_A2, paste0("fig3_A2_mito_KEGG_GOBP_", script_name),
+                  dirs = c(FIG3_OUTPUT, FIG_MANU_MAIN))
+
+pr_write_tables(res_A2$clusters, res_A2$data_pruned, FIG3_DATA, "fig3_A2_redundancy")
+```
+
+# 5. S11, OXPHOS subunit genes (Panel B)
+
+Gene-level heatmap of the OXPHOS complex subunits as MitoCarta 3.0 lists them
+(Rath et al., Nucleic Acids Res 2021, 49, D1541). The MitoCarta workbook is a
+third-party download that no script produces, it ships in data/external/.
+
+```{r panel_B_oxphos_genes}
+# ---- 5.1 MitoCarta 3.0 ----
+mitocarta_file <- file.path(EXTERNAL_DIR, "Human.MitoCarta3.0.xls")
+mitocarta_main <- read_required(
+  mitocarta_file,
+  producer = "no script. It is the MitoCarta 3.0 download (Rath et al. 2021), see README",
+  reader = read_excel, sheet = "A Human MitoCarta3.0"
+)
+pathway_col <- grep("MitoPathways", colnames(mitocarta_main), value = TRUE)[1]
+if (is.na(pathway_col)) {
+  stop("No MitoPathways column in ", mitocarta_file, ". Columns: ",
+       paste(colnames(mitocarta_main), collapse = ", "))
+}
+
+# MitoPathways is pipe-delimited, hierarchical with ">" separators, one row per gene
+mitocarta_pathways <- mitocarta_main %>%
+  select(gene_symbol = Symbol, pathways = all_of(pathway_col)) %>%
+  filter(!is.na(pathways), pathways != "0", pathways != "") %>%
+  separate_rows(pathways, sep = "\\s*\\|\\s*") %>%
+  mutate(pathways = trimws(pathways)) %>%
+  filter(pathways != "")
+
+# ---- 5.2 OXPHOS complex subunits ----
+complex_patterns <- list(
+  "Complex I" = "OXPHOS > Complex I > CI subunits",
+  "Complex II" = "OXPHOS > Complex II > CII subunits",
+  "Complex III" = "OXPHOS > Complex III > CIII subunits",
+  "Complex IV" = "OXPHOS > Complex IV > CIV subunits",
+  "Complex V" = "OXPHOS > Complex V > CV subunits"
+)
+
+mitocarta_complex_genes <- list()
+for (complex_name in names(complex_patterns)) {
+  pattern <- complex_patterns[[complex_name]]
+  genes <- mitocarta_pathways %>%
+    filter(pathways == pattern) %>%
+    pull(gene_symbol) %>%
+    unique()
+  if (length(genes) == 0) stop("No MitoCarta genes for '", pattern, "'")
+  mitocarta_complex_genes[[complex_name]] <- genes
+}
+message(sprintf("OXPHOS subunits per complex: %s, %d unique genes",
+                paste(sprintf("%s %d", names(mitocarta_complex_genes), lengths(mitocarta_complex_genes)), collapse = ", "),
+                length(unique(unlist(mitocarta_complex_genes)))))
+
+# ---- 5.3 DE results ----
+# One Ensembl ID per gene symbol for the per-gene panels (gene_symbol_dedup.R).
+results_4yo <- drop_duplicate_symbol_copies(
+  read_required(file.path(SAVED_OBJECTS, "results_4yo_annotated.rds"), producer = "01_rnaseq_DE/rnaseq_DE.Rmd"),
+  what = "results_4yo")
+results_8yo <- drop_duplicate_symbol_copies(
+  read_required(file.path(SAVED_OBJECTS, "results_8yo_annotated.rds"), producer = "01_rnaseq_DE/rnaseq_DE.Rmd"),
+  what = "results_8yo")
+
+# Age-normalized proteomics. "old" pools the 7 and 8 year animals.
+prot_4yo <- read_required(file.path(SAVED_OBJECTS, "prot_4yo_results_age_normalized.rds"),
+                          producer = "02_proteomics_DE/proteomics_DE.Rmd")
+prot_old <- read_required(file.path(SAVED_OBJECTS, "prot_old_results_age_normalized.rds"),
+                          producer = "02_proteomics_DE/proteomics_DE.Rmd")
+stopifnot(all(c("gene_symbol", "logFC") %in% names(prot_4yo)),
+          all(c("gene_symbol", "logFC") %in% names(prot_old)))
+
+all_complex_genes <- unlist(mitocarta_complex_genes, use.names = FALSE) %>% unique()
+
+gene_complex_map <- data.frame(
+  gene_symbol = unlist(mitocarta_complex_genes),
+  Complex = rep(names(mitocarta_complex_genes), sapply(mitocarta_complex_genes, length)),
+  stringsAsFactors = FALSE
+) %>%
+  distinct(gene_symbol, .keep_all = TRUE)
+
+rna_4yo <- results_4yo %>%
+  filter(gene_symbol %in% all_complex_genes) %>%
+  dplyr::select(gene_symbol, log2FC_4yo_R = log2FoldChange, padj_4yo_R = padj) %>%
+  distinct(gene_symbol, .keep_all = TRUE)
+
+rna_8yo <- results_8yo %>%
+  filter(gene_symbol %in% all_complex_genes) %>%
+  dplyr::select(gene_symbol, log2FC_8yo_R = log2FoldChange, padj_8yo_R = padj) %>%
+  distinct(gene_symbol, .keep_all = TRUE)
+
+# A gene with two protein groups keeps its first row (the limma table is sorted by
+# P value). RNA goes through gene_symbol_dedup.R, proteins do not.
+prot_4yo_df <- prot_4yo %>%
+  dplyr::rename(log2FC_4yo_P = logFC) %>%
+  filter(gene_symbol %in% all_complex_genes) %>%
+  dplyr::select(gene_symbol, log2FC_4yo_P) %>%
+  distinct(gene_symbol, .keep_all = TRUE)
+
+prot_old_df <- prot_old %>%
+  dplyr::rename(log2FC_8yo_P = logFC) %>%
+  filter(gene_symbol %in% all_complex_genes) %>%
+  dplyr::select(gene_symbol, log2FC_8yo_P) %>%
+  distinct(gene_symbol, .keep_all = TRUE)
+
+message(sprintf("OXPHOS genes found: RNA 4y %d, RNA 8y %d, Prot 4y %d, Prot 7-8y %d",
+                nrow(rna_4yo), nrow(rna_8yo), nrow(prot_4yo_df), nrow(prot_old_df)))
+
+# ---- 5.4 Matrix and heatmap ----
+gene_data <- gene_complex_map %>%
+  left_join(rna_4yo, by = "gene_symbol") %>%
+  left_join(rna_8yo, by = "gene_symbol") %>%
+  left_join(prot_4yo_df, by = "gene_symbol") %>%
+  left_join(prot_old_df, by = "gene_symbol") %>%
+  filter(!is.na(log2FC_4yo_R) | !is.na(log2FC_8yo_R))  # at least one RNA value
+if (nrow(gene_data) == 0) stop("No OXPHOS subunit gene has an RNA value, S11 cannot be drawn")
+
+gene_data <- gene_data %>%
+  mutate(Complex = factor(Complex, levels = c("Complex I", "Complex II", "Complex III",
+                                               "Complex IV", "Complex V"))) %>%
+  arrange(Complex, gene_symbol)
+
+mat_cols <- c("log2FC_4yo_R", "log2FC_4yo_P", "log2FC_8yo_R", "log2FC_8yo_P")
+mat_cols_present <- intersect(mat_cols, names(gene_data))
+if (!identical(mat_cols_present, mat_cols)) {
+  stop("S11 matrix is missing a layer: ", paste(setdiff(mat_cols, mat_cols_present), collapse = ", "))
+}
+
+mat <- as.matrix(gene_data[, mat_cols_present, drop = FALSE])
+rownames(mat) <- gene_data$gene_symbol
+
+# Column split by age, derived from the layer names before they are shortened, so a
+# column can never carry the wrong age label.
+col_split <- factor(ifelse(grepl("_4yo_", mat_cols_present), "4y", "8y/7-8y"),
+                    levels = c("4y", "8y/7-8y"))
+
+# Age sits in the column split title, the column names show the omics type only
+colnames(mat) <- gsub("log2FC_", "", colnames(mat))
+colnames(mat) <- gsub("4yo_R$", "RNA", colnames(mat))
+colnames(mat) <- gsub("8yo_R$", "RNA", colnames(mat))
+colnames(mat) <- gsub("4yo_P$", "Prot", colnames(mat))
+colnames(mat) <- gsub("8yo_P$", "Prot", colnames(mat))
+
+message(sprintf("S11 matrix: %d genes x %d columns", nrow(mat), ncol(mat)))
+
+# Significance stars, RNA columns only (column 1 is RNA 4y, column 3 is RNA 8y)
+sig_mat <- matrix("", nrow = nrow(mat), ncol = ncol(mat))
+rownames(sig_mat) <- rownames(mat)
+colnames(sig_mat) <- colnames(mat)
+
+sig_mat[!is.na(gene_data$padj_4yo_R) & gene_data$padj_4yo_R < 0.05, 1] <- "*"
+sig_mat[!is.na(gene_data$padj_4yo_R) & gene_data$padj_4yo_R < 0.01, 1] <- "**"
+sig_mat[!is.na(gene_data$padj_4yo_R) & gene_data$padj_4yo_R < 0.001, 1] <- "***"
+
+sig_mat[!is.na(gene_data$padj_8yo_R) & gene_data$padj_8yo_R < 0.05, 3] <- "*"
+sig_mat[!is.na(gene_data$padj_8yo_R) & gene_data$padj_8yo_R < 0.01, 3] <- "**"
+sig_mat[!is.na(gene_data$padj_8yo_R) & gene_data$padj_8yo_R < 0.001, 3] <- "***"
+
+col_fun <- colorRamp2(c(-2, 0, 2), c("#4575B4", "#F5F5F5", "#D4786C"))
+
+# A fixed cell tall enough for 11 pt gene names (HM_CELL_H_CM in _common_theme.R)
+n_genes <- nrow(mat)
+cell_height <- HM_CELL_H_CM
+
+ht <- Heatmap(
+  mat,
+  name = "log2FC",
+  col = col_fun,
+  na_col = "grey90",
+
+  # Row settings
+  cluster_rows = FALSE,
+  row_split = gene_data$Complex,
+  row_title_rot = 0,
+  row_title_gp = gpar(fontsize = TEXT_PT, fontface = "bold"),
+  row_gap = unit(1.5, "mm"),
+  show_row_names = TRUE,
+  row_names_gp = gpar(fontsize = TEXT_PT),
+  row_names_side = "left",
+
+  # Column settings
+  cluster_columns = FALSE,
+  column_split = col_split,
+  column_title_gp = gpar(fontsize = TEXT_PT, fontface = "bold"),
+  column_gap = unit(2, "mm"),
+  show_column_names = TRUE,
+  column_names_side = "top",
+  column_names_gp = gpar(fontsize = TEXT_PT),
+  column_names_rot = 0,
+  column_names_centered = TRUE,
+
+  # Border
+  border = TRUE,
+  border_gp = gpar(col = "grey60", lwd = 0.2),
+
+  # Cells
+  rect_gp = gpar(col = "white", lwd = 0.3),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    if (!is.na(mat[i, j]) && sig_mat[i, j] != "") {
+      grid.text(sig_mat[i, j], x, y, gp = gpar(fontsize = HM_STAR_PT, col = "black"))
+    }
+  },
+
+  # Size
+  width = unit(ncol(mat) * HM_COL_W_CM, "cm"),
+  height = unit(n_genes * cell_height, "cm"),
+
+  # Legend
+  heatmap_legend_param = list(
+    title = "log2FC\n(TgHD vs WT)",
+    title_gp = gpar(fontsize = TEXT_PT, fontface = "bold"),
+    labels_gp = gpar(fontsize = TEXT_PT),
+    at = c(-2, -1, 0, 1, 2),
+    legend_height = unit(3.5, "cm"),
+    direction = "vertical"
+  )
+)
+
+# The same draw arguments for the inline display and the saved files
+.draw_B <- list(column_title = "OXPHOS Complex Genes (MitoCarta 3.0)",
+                column_title_gp = gpar(fontsize = TITLE_PT, fontface = "bold"),
+                heatmap_legend_side = "right",
+                padding = unit(c(2, 8, 4, 2), "mm"))
+do.call(draw, c(list(ht), .draw_B))
+
+# hm_save() measures the drawn size and opens the devices at that size
+hm_save(ht,
+        base_name = paste0("fig3_B_OXPHOS_MitoCarta_", script_name),
+        dirs      = FIG3_OUTPUT,
+        draw_args = .draw_B)
+
+# ---- 5.5 Gene list ----
+gene_export <- gene_data %>%
+  dplyr::select(gene_symbol, Complex, starts_with("log2FC"), starts_with("padj")) %>%
+  arrange(Complex, gene_symbol)
+
+oxphos_csv <- file.path(FIG3_DATA, paste0("MitoCarta_OXPHOS_genes_", script_name, ".csv"))
+write.csv(gene_export, oxphos_csv, row.names = FALSE)
+message("Wrote ", oxphos_csv, " (", nrow(gene_export), " genes)")
+```
+
+# 6. Fig 5C, OXPHOS complex GSEA
+
+Complex-level GSEA of the MitoCarta subunit gene sets, drawn by hand because the row
+labels are the complex names rather than the pathway names.
+
+```{r panel_C_oxphos_complex_gsea}
+# Every MitoCarta OXPHOS pathway (subunits and assembly factors)
+oxphos_all <- gsea_annotated %>%
+  dplyr::filter(
+    Database == "MitoCarta",
+    str_detect(Pathway_ID, regex("OXPHOS", ignore_case = TRUE))
+  )
+message(sprintf("MitoCarta OXPHOS pathways in gsea_annotated: %d (%d rows)",
+                n_distinct(oxphos_all$Pathway_ID), nrow(oxphos_all)))
+
+# Subunit sets only. Complex II has four subunits (SDHA, SDHB, SDHC, SDHD), below the
+# GSEA minimum set size of 5, so it has no MitoCarta result and no row here. Its
+# genes are drawn individually in S11.
+oxphos_plot_data <- oxphos_all %>%
+  dplyr::filter(str_detect(Pathway_ID, "SUBUNITS")) %>%
+  to_plot_columns() %>%
+  dplyr::mutate(
+    Complex_Name = case_when(
+      str_detect(Pathway_ID, "COMPLEX_I_") ~ "Complex I",
+      str_detect(Pathway_ID, "COMPLEX_II_") ~ "Complex II",
+      str_detect(Pathway_ID, "COMPLEX_III_") ~ "Complex III",
+      str_detect(Pathway_ID, "COMPLEX_IV_") ~ "Complex IV",
+      str_detect(Pathway_ID, "COMPLEX_V_") ~ "Complex V",
+      TRUE ~ "Other"
+    )
+  ) %>%
+  dplyr::filter(Complex_Name != "Other")
+
+if (nrow(oxphos_plot_data) == 0) {
+  stop("No MitoCarta OXPHOS subunit rows for the four display columns, Fig 5C cannot be drawn")
+}
+
+complex_levels <- c("Complex I", "Complex II", "Complex III", "Complex IV", "Complex V")
+existing_complexes <- intersect(complex_levels, unique(oxphos_plot_data$Complex_Name))
+message(sprintf("Fig 5C: %d rows, complexes %s", nrow(oxphos_plot_data),
+                paste(existing_complexes, collapse = ", ")))
+if (!"Complex II" %in% existing_complexes) {
+  message("Complex II has no GSEA result (4 subunits, below min_size 5), as expected")
+}
+
+oxphos_plot_data <- oxphos_plot_data %>%
+  dplyr::mutate(Complex_Name = factor(Complex_Name, levels = rev(existing_complexes)))
+
+n_pathways <- length(existing_complexes)
+
+# Dot size, the shared sqrt(-log10 FDR) transform
+oxphos_plot_data <- oxphos_plot_data %>%
+  dplyr::mutate(size_val = dothm_sqrt_size(p.adjust))
+
+p_oxphos <- ggplot(oxphos_plot_data, aes(x = Plot_Column, y = Complex_Name))
+
+# Horizontal grid lines
+grid_data <- data.frame(Complex_Name = factor(existing_complexes, levels = rev(existing_complexes)))
+p_oxphos <- p_oxphos + geom_segment(
+  data = grid_data,
+  aes(x = 0.6, xend = 4.4, y = Complex_Name, yend = Complex_Name),
+  color = "grey85", linewidth = 0.15, inherit.aes = FALSE
+)
+
+# Non-significant dots
+nonsig_data <- oxphos_plot_data %>% dplyr::filter(!Significant)
+if (nrow(nonsig_data) > 0) {
+  p_oxphos <- p_oxphos + geom_point(data = nonsig_data, color = "grey80", size = 1.5, shape = 16)
+}
+
+# Significant dots
+sig_data <- oxphos_plot_data %>% dplyr::filter(Significant)
+if (nrow(sig_data) > 0) {
+  p_oxphos <- p_oxphos + geom_point(
+    data = sig_data,
+    aes(color = NES, size = size_val),
+    shape = 16
+  )
+}
+
+# Shared muted NES scale at +-2.5 (the +-4 range washed the mitochondrial NES out)
+# and the shared FDR size scale, both from dot_heatmap_aesthetics.R
+p_oxphos <- p_oxphos + dothm_nes_scale(muted = TRUE, barwidth = 0.8, barheight = 3)
+p_oxphos <- p_oxphos + dothm_size_scale()
+
+# Axes
+p_oxphos <- p_oxphos + scale_x_discrete(expand = expansion(mult = c(0.02, 0.02)), drop = FALSE)
+p_oxphos <- p_oxphos + scale_y_discrete(expand = expansion(mult = c(0.08, 0.08)))
+
+# Vertical separator between the ages
+p_oxphos <- p_oxphos + geom_vline(xintercept = 2.5, linetype = "dashed", color = "grey60", linewidth = 0.5)
+
+# Column headers drawn as text
+header_y1 <- n_pathways + 0.9
+header_y2 <- n_pathways + 0.5
+
+p_oxphos <- p_oxphos +
+  annotate("text", x = 1.5, y = header_y1, label = "4y", size = 2.5, fontface = "bold") +
+  annotate("text", x = 3.5, y = header_y1, label = "8y/7-8y", size = 2.5, fontface = "bold") +
+  annotate("text", x = 1, y = header_y2, label = "RNA", size = 2.0) +
+  annotate("text", x = 2, y = header_y2, label = "Prot", size = 2.0) +
+  annotate("text", x = 3, y = header_y2, label = "RNA", size = 2.0) +
+  annotate("text", x = 4, y = header_y2, label = "Prot", size = 2.0)
+
+# Theme, 11 pt row labels and legend, 12 pt title
+p_oxphos <- p_oxphos +
+  labs(title = "OXPHOS Complex GSEA",
+       subtitle = NULL,
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 8) +
+  theme(
+    plot.title = element_text(face = "bold", size = TITLE_PT, hjust = 0.5),
+    plot.subtitle = element_text(size = TEXT_PT, hjust = 0.5, color = "grey40"),
+    axis.text.x = element_blank(),
+    axis.text.y = element_text(size = TEXT_PT, color = "black", margin = margin(r = 2)),
+    axis.ticks = element_blank(),
+    panel.grid = element_blank(),
+    panel.border = element_rect(color = "grey60", fill = NA, linewidth = 0.4),
+    legend.position = "right",
+    legend.box = "vertical",
+    legend.title = element_text(size = TEXT_PT),
+    legend.text = element_text(size = TEXT_PT),
+    legend.key.size = unit(0.45, "cm"),
+    legend.margin = margin(l = 2),
+    plot.margin = margin(t = 10, r = 5, b = 5, l = 2)
+  ) +
+  coord_cartesian(clip = "off",
+                  xlim = c(0.5, 4.5),
+                  ylim = c(0.5, n_pathways + 0.9))
+
+print(p_oxphos)
+
+# One size for both folders, wide enough for the 11 pt labels and the legend
+save_panel(p_oxphos, paste0("fig3_C_OXPHOS_complex_GSEA_v2_", script_name),
+           dirs = c(FIG3_OUTPUT, FIG_MANU_MAIN), width = 4.4, height = 3.0)
+```
+
+# 7. OXPHOS complex summary bar plot (by-product)
+
+Mean RNA log2FC per complex from the S11 gene table. Not a manuscript panel, kept on
+record.
+
+```{r panel_C_complex_summary_bar}
+complex_summary <- gene_data %>%
+  dplyr::group_by(Complex) %>%
+  dplyr::summarise(
+    n_genes = n(),
+    mean_4yo_R = mean(log2FC_4yo_R, na.rm = TRUE),
+    mean_8yo_R = mean(log2FC_8yo_R, na.rm = TRUE),
+    mean_4yo_P = if("log2FC_4yo_P" %in% names(gene_data)) mean(log2FC_4yo_P, na.rm = TRUE) else NA_real_,
+    mean_8yo_P = if("log2FC_8yo_P" %in% names(gene_data)) mean(log2FC_8yo_P, na.rm = TRUE) else NA_real_,
+    sig_4yo_R = if("padj_4yo_R" %in% names(gene_data)) sum(padj_4yo_R < 0.05, na.rm = TRUE) else NA_integer_,
+    sig_8yo_R = if("padj_8yo_R" %in% names(gene_data)) sum(padj_8yo_R < 0.05, na.rm = TRUE) else NA_integer_,
+    .groups = "drop"
+  )
+print(as.data.frame(complex_summary))
+
+complex_long <- complex_summary %>%
+  dplyr::select(Complex, mean_4yo_R, mean_8yo_R) %>%
+  tidyr::pivot_longer(
+    cols = c(mean_4yo_R, mean_8yo_R),
+    names_to = "Timepoint",
+    values_to = "mean_log2FC"
+  ) %>%
+  dplyr::mutate(
+    Timepoint = case_when(
+      Timepoint == "mean_4yo_R" ~ "4y",
+      Timepoint == "mean_8yo_R" ~ "8y"
+    ),
+    Timepoint = factor(Timepoint, levels = c("4y", "8y")),
+    Complex = factor(Complex, levels = c("Complex I", "Complex II", "Complex III",
+                                          "Complex IV", "Complex V"))
+  )
+
+p_complex_summary <- ggplot(complex_long, aes(x = Complex, y = mean_log2FC, fill = Timepoint)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.6) +
+  geom_hline(yintercept = 0, linetype = "solid", color = "grey40", linewidth = 0.4) +
+  scale_fill_manual(
+    values = c("4y" = "#D4786C", "8y" = "#4575B4")  # muted palette
+  ) +
+  scale_y_continuous(
+    limits = c(-0.35, 0.3),
+    breaks = seq(-0.3, 0.3, by = 0.1)
+  ) +
+  labs(
+    title = "OXPHOS Complex Expression Summary",
+    subtitle = "Mean log2FC (TgHD vs WT) across complex subunits",
+    x = NULL,
+    y = "Mean log2FC (RNA-seq)",
+    fill = "Timepoint"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    plot.title = element_text(face = "bold", size = 11, hjust = 0.5),
+    plot.subtitle = element_text(size = 9, hjust = 0.5, color = "grey40"),
+    axis.text.x = element_text(size = 9, angle = 0),
+    axis.text.y = element_text(size = 8),
+    axis.title.y = element_text(size = 9),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = "top",
+    legend.title = element_text(size = 8),
+    legend.text = element_text(size = 8)
+  )
+
+print(p_complex_summary)
+
+save_panel(p_complex_summary, paste0("fig3_C_complex_summary_bar_", script_name),
+           dirs = FIG3_OUTPUT, width = 5, height = 3.5)
+```
+
+# 8. Fig 5D, mitochondrial regulatory genes
+
+MitoCarta 3.0 dynamics and mtDNA-maintenance genes plus literature-selected
+regulators, with the DE and proteomics tables loaded for S11.
+
+```{r panel_D_mito_regulatory}
+# ---- 8.1 MitoCarta categories ----
+# Matched with a fixed, case-insensitive substring on the parsed MitoPathways
+pathway_patterns <- list(
+  "Fusion" = "Dynamics and surveillance > Fusion",
+  "Fission" = "Dynamics and surveillance > Fission",
+  "mtDNA" = "Central dogma > mtDNA maintenance"
+)
+
+mito_reg_genes <- list()
+for (cat_name in names(pathway_patterns)) {
+  pattern <- pathway_patterns[[cat_name]]
+  genes <- mitocarta_pathways %>%
+    dplyr::filter(str_detect(pathways, fixed(pattern, ignore_case = TRUE))) %>%
+    dplyr::pull(gene_symbol) %>%
+    unique()
+  if (length(genes) == 0) stop("No MitoCarta genes match '", pattern, "'")
+  mito_reg_genes[[cat_name]] <- genes
+}
+
+# ---- 8.2 Literature-selected regulators ----
+# Added when the symbol is present in the 8-year annotation. A category with no
+# gene present stops, a missing candidate is printed.
+#   Biogenesis        PGC-1a and its partners (Cui et al. 2006, Kim et al. 2010)
+#   Upstream          CREB1, transcriptional regulator upstream of PGC-1a
+#                     (Cui et al. 2006, CREB/TAF4 pathway)
+#   Import/Apoptosis  TOM/TIM import machinery and cytochrome c (Yano et al. 2014,
+#                     Shirendeb et al. 2011). PPIF is cyclophilin D, the regulator of
+#                     the permeability transition pore, so it sits here with CYCS.
+available_genes <- results_8yo$gene_symbol
+literature_genes <- list(
+  "Biogenesis"       = c("PPARGC1A", "NRF1", "SIRT1"),
+  "Upstream"         = c("CREB1"),
+  "Import/Apoptosis" = c("TOMM40", "TOMM20", "TIMM23", "CYCS", "PPIF")
+)
+for (cat_name in names(literature_genes)) {
+  candidates <- literature_genes[[cat_name]]
+  found <- candidates[candidates %in% available_genes]
+  if (length(found) < length(candidates)) {
+    message("  ", cat_name, ": not in the 8-year annotation, ",
+            paste(setdiff(candidates, found), collapse = ", "))
+  }
+  if (length(found) == 0) stop("Fig 5D category '", cat_name, "' has no gene in results_8yo")
+  mito_reg_genes[[cat_name]] <- found
+}
+message(sprintf("Fig 5D genes per category: %s",
+                paste(sprintf("%s %d", names(mito_reg_genes), lengths(mito_reg_genes)), collapse = ", ")))
+
+# ---- 8.3 Gene to category map ----
+all_reg_genes <- unlist(mito_reg_genes, use.names = FALSE) %>% unique()
+
+# first category wins for a gene listed twice
+gene_cat_map <- data.frame(
+  gene_symbol = unlist(mito_reg_genes),
+  Category = rep(names(mito_reg_genes), sapply(mito_reg_genes, length)),
+  stringsAsFactors = FALSE
+) %>%
+  dplyr::distinct(gene_symbol, .keep_all = TRUE)
+
+# ---- 8.4 Expression layers ----
+rna_4yo <- results_4yo %>%
+  dplyr::filter(gene_symbol %in% all_reg_genes) %>%
+  dplyr::select(gene_symbol, log2FC_4yo_R = log2FoldChange, padj_4yo_R = padj) %>%
+  dplyr::distinct(gene_symbol, .keep_all = TRUE)
+
+rna_8yo <- results_8yo %>%
+  dplyr::filter(gene_symbol %in% all_reg_genes) %>%
+  dplyr::select(gene_symbol, log2FC_8yo_R = log2FoldChange, padj_8yo_R = padj) %>%
+  dplyr::distinct(gene_symbol, .keep_all = TRUE)
+
+prot_4yo_df <- prot_4yo %>%
+  dplyr::rename(log2FC_4yo_P = logFC) %>%
+  dplyr::filter(gene_symbol %in% all_reg_genes) %>%
+  dplyr::select(gene_symbol, log2FC_4yo_P) %>%
+  dplyr::distinct(gene_symbol, .keep_all = TRUE)
+
+prot_old_df <- prot_old %>%
+  dplyr::rename(log2FC_8yo_P = logFC) %>%
+  dplyr::filter(gene_symbol %in% all_reg_genes) %>%
+  dplyr::select(gene_symbol, log2FC_8yo_P) %>%
+  dplyr::distinct(gene_symbol, .keep_all = TRUE)
+
+gene_data_reg <- gene_cat_map %>%
+  dplyr::left_join(rna_4yo, by = "gene_symbol") %>%
+  dplyr::left_join(rna_8yo, by = "gene_symbol") %>%
+  dplyr::left_join(prot_4yo_df, by = "gene_symbol") %>%
+  dplyr::left_join(prot_old_df, by = "gene_symbol") %>%
+  dplyr::filter(!is.na(log2FC_4yo_R) | !is.na(log2FC_8yo_R))
+if (nrow(gene_data_reg) == 0) stop("No regulatory gene has an RNA value, Fig 5D cannot be drawn")
+
+message(sprintf("Fig 5D: %d of %d genes with expression data (RNA 4y %d, RNA 8y %d, Prot 4y %d, Prot 7-8y %d)",
+                nrow(gene_data_reg), length(all_reg_genes),
+                nrow(rna_4yo), nrow(rna_8yo), nrow(prot_4yo_df), nrow(prot_old_df)))
+
+# ---- 8.5 Matrix and heatmap ----
+cat_order <- c("Biogenesis", "Upstream", "mtDNA", "Import/Apoptosis", "Fusion", "Fission")
+cat_order <- intersect(cat_order, unique(gene_data_reg$Category))
+
+gene_data_reg <- gene_data_reg %>%
+  dplyr::mutate(Category = factor(Category, levels = cat_order)) %>%
+  dplyr::arrange(Category, gene_symbol)
+
+mat_cols <- c("log2FC_4yo_R", "log2FC_4yo_P", "log2FC_8yo_R", "log2FC_8yo_P")
+mat_cols_present <- intersect(mat_cols, names(gene_data_reg))
+if (!identical(mat_cols_present, mat_cols)) {
+  stop("Fig 5D matrix is missing a layer: ", paste(setdiff(mat_cols, mat_cols_present), collapse = ", "))
+}
+
+mat_reg <- as.matrix(gene_data_reg[, mat_cols_present, drop = FALSE])
+rownames(mat_reg) <- gene_data_reg$gene_symbol
+
+# Column split by age, from the layer names (see S11)
+col_split <- factor(ifelse(grepl("_4yo_", mat_cols_present), "4y", "8y/7-8y"),
+                    levels = c("4y", "8y/7-8y"))
+
+colnames(mat_reg) <- gsub("log2FC_", "", colnames(mat_reg))
+colnames(mat_reg) <- gsub("4yo_R$", "RNA", colnames(mat_reg))
+colnames(mat_reg) <- gsub("8yo_R$", "RNA", colnames(mat_reg))
+colnames(mat_reg) <- gsub("4yo_P$", "Prot", colnames(mat_reg))
+colnames(mat_reg) <- gsub("8yo_P$", "Prot", colnames(mat_reg))
+
+message(sprintf("Fig 5D matrix: %d genes x %d columns, log2FC range %.2f to %.2f",
+                nrow(mat_reg), ncol(mat_reg), min(mat_reg, na.rm = TRUE), max(mat_reg, na.rm = TRUE)))
+
+# Significance stars, RNA columns only, one star at FDR < 0.05
+sig_mat_reg <- matrix("", nrow = nrow(mat_reg), ncol = ncol(mat_reg))
+rownames(sig_mat_reg) <- rownames(mat_reg)
+colnames(sig_mat_reg) <- colnames(mat_reg)
+sig_mat_reg[!is.na(gene_data_reg$padj_4yo_R) & gene_data_reg$padj_4yo_R < 0.05, 1] <- "*"
+sig_mat_reg[!is.na(gene_data_reg$padj_8yo_R) & gene_data_reg$padj_8yo_R < 0.05, 3] <- "*"
+
+col_fun <- colorRamp2(c(-2, 0, 2), c("#4575B4", "#F5F5F5", "#D4786C"))
+
+n_genes <- nrow(mat_reg)
+cell_height <- HM_CELL_H_CM
+
+ht_reg <- Heatmap(
+  mat_reg,
+  name = "log2FC",
+  col = col_fun,
+  na_col = "grey90",
+
+  # Row settings
+  cluster_rows = FALSE,
+  row_split = gene_data_reg$Category,
+  row_title_rot = 0,
+  row_title_gp = gpar(fontsize = TEXT_PT, fontface = "bold"),
+  row_gap = unit(1.5, "mm"),
+  show_row_names = TRUE,
+  row_names_gp = gpar(fontsize = TEXT_PT),
+  row_names_side = "left",
+
+  # Column settings
+  cluster_columns = FALSE,
+  column_split = col_split,
+  column_title_gp = gpar(fontsize = TEXT_PT, fontface = "bold"),
+  column_gap = unit(2, "mm"),
+  show_column_names = TRUE,
+  column_names_side = "top",
+  column_names_gp = gpar(fontsize = TEXT_PT),
+  column_names_rot = 0,
+  column_names_centered = TRUE,
+
+  # Border
+  border = TRUE,
+  border_gp = gpar(col = "grey60", lwd = 0.2),
+
+  # Cells
+  rect_gp = gpar(col = "white", lwd = 0.3),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    if (!is.na(mat_reg[i, j]) && sig_mat_reg[i, j] != "") {
+      grid.text(sig_mat_reg[i, j], x, y, gp = gpar(fontsize = HM_STAR_PT, col = "black"))
+    }
+  },
+
+  # Size
+  width = unit(ncol(mat_reg) * HM_COL_W_CM, "cm"),
+  height = unit(n_genes * cell_height, "cm"),
+
+  # Legend
+  heatmap_legend_param = list(
+    title = "log2FC\n(TgHD vs WT)",
+    title_gp = gpar(fontsize = TEXT_PT, fontface = "bold"),
+    labels_gp = gpar(fontsize = TEXT_PT),
+    at = c(-2, -1, 0, 1, 2),
+    legend_height = unit(3.5, "cm"),
+    direction = "vertical"
+  )
+)
+
+.draw_D <- list(column_title = "Mitochondrial Regulatory Genes",
+                column_title_gp = gpar(fontsize = TITLE_PT, fontface = "bold"),
+                heatmap_legend_side = "right",
+                padding = unit(c(2, 8, 4, 2), "mm"))
+do.call(draw, c(list(ht_reg), .draw_D))
+
+hm_save(ht_reg,
+        base_name = paste0("fig3_D_mito_regulatory_", script_name),
+        dirs      = c(FIG3_OUTPUT, FIG_MANU_MAIN),
+        draw_args = .draw_D)
+
+# ---- 8.6 Gene list ----
+gene_export <- gene_data_reg %>%
+  dplyr::select(gene_symbol, Category, starts_with("log2FC"), starts_with("padj"))
+
+reg_csv <- file.path(FIG3_DATA, paste0("mito_regulatory_genes_", script_name, ".csv"))
+write.csv(gene_export, reg_csv, row.names = FALSE)
+message("Wrote ", reg_csv, " (", nrow(gene_export), " genes)")
+```
+
+# 9. S13, glycolysis and calcium GSEA (Panels E1, E2)
+
+E1 selects pathways by keyword from every theme, E2 takes the whole
+Ion_Channel_Calcium theme (a keyword filter missed most of its pathways).
+
+```{r panel_E_glycolysis_calcium}
+# ---- 9.1 Glycolysis keywords ----
+# "glycoly" matches glycolysis and glycolytic. The earlier keyword "glycol" also
+# matched glycolipid and glycolate pathways. The names matched by both patterns are
+# printed so the difference is on record.
+glycolysis_keywords <- c(
+  "glycoly", "gluconeo", "glucose", "pyruvate", "lactate",
+  "hexokinase", "pentose phosphate", "carbohydrate"
+)
+glyco_pattern <- paste(glycolysis_keywords, collapse = "|")
+glyco_pattern_previous <- paste(c("glycol", glycolysis_keywords[-1]), collapse = "|")
+
+human_pathway_names <- unique(gsea_annotated$Pathway_Name[gsea_annotated$Organism == "human"])
+matched_previous <- sort(human_pathway_names[grepl(glyco_pattern_previous, human_pathway_names, ignore.case = TRUE)])
+matched_current  <- sort(human_pathway_names[grepl(glyco_pattern, human_pathway_names, ignore.case = TRUE)])
+message(sprintf("Glycolysis keywords, previous pattern '%s': %d pathway names", glyco_pattern_previous, length(matched_previous)))
+print(matched_previous)
+message(sprintf("Glycolysis keywords, current pattern '%s': %d pathway names", glyco_pattern, length(matched_current)))
+print(matched_current)
+message("Dropped by the current pattern: ",
+        if (length(setdiff(matched_previous, matched_current)) == 0) "none" else
+          paste(setdiff(matched_previous, matched_current), collapse = "; "))
+
+# ---- 9.2 Panel data ----
+glyco_data <- gsea_annotated %>%
+  dplyr::filter(
+    Organism == "human",
+    grepl(glyco_pattern, Pathway_Name, ignore.case = TRUE)
+  ) %>%
+  to_plot_columns() %>%
+  dplyr::mutate(Panel_Group = "Glycolysis / Glucose")
+if (nrow(glyco_data) == 0) stop("No glycolysis pathways matched, S13 E1 cannot be drawn")
+
+calcium_data <- gsea_annotated %>%
+  dplyr::filter(
+    Organism == "human",
+    Master_Theme == "Ion_Channel_Calcium"
+  ) %>%
+  to_plot_columns() %>%
+  dplyr::mutate(Panel_Group = "Calcium")
+if (nrow(calcium_data) == 0) stop("No Ion_Channel_Calcium pathways, S13 E2 cannot be drawn")
+
+message(sprintf("S13: glycolysis %d pathways (%d rows), calcium %d pathways (%d rows)",
+                n_distinct(glyco_data$Pathway_Name), nrow(glyco_data),
+                n_distinct(calcium_data$Pathway_Name), nrow(calcium_data)))
+
+# ---- 9.3 E1, glycolysis ----
+# Both panels size through dothm_dims() like every other dot heatmap and carry no
+# subtitle. The PNG is written on a white background, the PDF as ggsave leaves it.
+p_E1 <- create_gsea_dot_heatmap(
+  glyco_data,
+  title = "Glycolysis / Glucose Metabolism",
+  subtitle = NULL,
+  max_pathways = 25,
+  show_db_strip = TRUE,
+  show_db_legend = TRUE,
+  clean_prefix = "^MITOCARTA_",
+  protein_boost = protein_boost_gsea
+)
+d <- dothm_dims(nlevels(p_E1$data$Pathway_Name_Clean), 4,
+                labels = levels(p_E1$data$Pathway_Name_Clean))
+ggsave(file.path(FIG3_OUTPUT, paste0("fig3_E1_glycolysis_", script_name, ".pdf")),
+       p_E1, width = d$width, height = d$height)
+ggsave(file.path(FIG3_OUTPUT, paste0("fig3_E1_glycolysis_", script_name, ".png")),
+       p_E1, width = d$width, height = d$height, dpi = 300, bg = "white")
+message("Wrote fig3_E1_glycolysis_", script_name, " to ", FIG3_OUTPUT)
+print(p_E1)
+
+# ---- 9.4 E2, calcium ----
+p_E2 <- create_gsea_dot_heatmap(
+  calcium_data,
+  title = "Calcium Signaling / Ion Channels",
+  subtitle = NULL,
+  max_pathways = 30,
+  show_db_strip = TRUE,
+  show_db_legend = TRUE,
+  protein_boost = protein_boost_gsea
+)
+d <- dothm_dims(nlevels(p_E2$data$Pathway_Name_Clean), 4,
+                labels = levels(p_E2$data$Pathway_Name_Clean))
+ggsave(file.path(FIG3_OUTPUT, paste0("fig3_E2_calcium_", script_name, ".pdf")),
+       p_E2, width = d$width, height = d$height)
+ggsave(file.path(FIG3_OUTPUT, paste0("fig3_E2_calcium_", script_name, ".png")),
+       p_E2, width = d$width, height = d$height, dpi = 300, bg = "white")
+message("Wrote fig3_E2_calcium_", script_name, " to ", FIG3_OUTPUT)
+print(p_E2)
+```
+
+# 10. Session info
+
+```{r session_info}
+sessionInfo()
+```

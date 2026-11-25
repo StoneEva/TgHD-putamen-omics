@@ -1,0 +1,1370 @@
+---
+title: "Figure 2 and Supplementary Figures S1 to S4 and S6: model characterisation"
+output: html_document
+---
+
+Figure 2 of the TgHD minipig manuscript (panels B to E) and Supplementary Figures S1
+(PCA), S2 (RNA-seq volcanoes for every comparison), S3 (proteomics volcanoes), S4
+(validation scatters) and S6 (pathview maps of the KEGG Huntington disease pathway).
+Panel A is a study design schematic drawn outside R. The file stems keep the historical
+`fig1_` prefix that the compile scripts read.
+
+Inputs. The annotated DESeq2 tables and `dds_all.rds` from 01_rnaseq_DE, the
+age-normalised proteomics matrix, metadata and limma tables from 02_proteomics_DE, the
+qPCR and pathway NES validation objects from 06_validation, and `GSEA_master_results.rds`
+from 04_gsea. Outputs go to `manuscript_figures/fig1_model/` (output, final_graphs1 and
+data), the four main panels also to `figures_main_v1`.
+
+# 1. Setup
+
+```{r setup, warning = TRUE, message = TRUE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE,
+                      fig.width = 10, fig.height = 8)
+
+## Shared configuration. Finds the project root and defines every folder.
+.config <- c("config.R", "../config.R", "../../config.R", "scripts_public/config.R")
+.config <- .config[file.exists(.config)][1]
+if (is.na(.config)) stop("config.R not found. Run from the project root or from scripts_public/.")
+source(.config)
+
+library(DESeq2)
+library(pathview)
+library(ggplot2)
+library(ggrepel)
+library(patchwork)
+library(png)
+library(grid)
+library(dplyr)
+library(tidyr)
+
+source(file.path(BASE_DIR, "scripts_public", "08_figures", "helpers", "_common_theme.R"))
+source(file.path(BASE_DIR, "scripts_public", "08_figures", "helpers", "dot_heatmap_aesthetics.R"))
+source(file.path(BASE_DIR, "scripts_public", "08_figures", "helpers", "gsea_dot_heatmap_utils.R"))
+source(file.path(BASE_DIR, "scripts_public", "08_figures", "helpers", "gene_symbol_dedup.R"))
+
+script_name <- "fig1_model_script"
+FIG1_DIR    <- file.path(FIG_DIR, "fig1_model")
+FIG1_DATA   <- file.path(FIG1_DIR, "data")
+FIG1_OUTPUT <- file.path(FIG1_DIR, "output")
+## compile_supplementary_figures.py reads S2 and S3 from this folder and every other
+## supplementary panel of this script from FIG1_OUTPUT.
+FIG1_FINAL  <- file.path(FIG1_DIR, "final_graphs1")
+for (d in c(FIG1_DATA, FIG1_OUTPUT, FIG1_FINAL, FIG_MANU_MAIN)) {
+  dir.create(d, recursive = TRUE, showWarnings = FALSE)
+}
+```
+
+# 2. Load inputs
+
+```{r load_inputs}
+## ---- RNA-seq ----
+rna_producer <- "01_rnaseq_DE/rnaseq_DE.Rmd"
+results_4yo            <- read_required(file.path(SAVED_OBJECTS, "results_4yo_annotated.rds"), producer = rna_producer)
+results_8yo            <- read_required(file.path(SAVED_OBJECTS, "results_8yo_annotated.rds"), producer = rna_producer)
+results_all            <- read_required(file.path(SAVED_OBJECTS, "results_all_annotated.rds"), producer = rna_producer)
+results_wt_aging       <- read_required(file.path(SAVED_OBJECTS, "results_wt_aging_annotated.rds"), producer = rna_producer)
+results_tg_progression <- read_required(file.path(SAVED_OBJECTS, "results_tg_progression_annotated.rds"), producer = rna_producer)
+results_interaction    <- read_required(file.path(SAVED_OBJECTS, "results_interaction_annotated.rds"), producer = rna_producer)
+dds_all                <- read_required(file.path(SAVED_OBJECTS, "dds_all.rds"), producer = rna_producer)
+
+## ---- Proteomics, age-normalised ----
+prot_producer <- "02_proteomics_DE/proteomics_DE.Rmd"
+prot_log2     <- read_required(file.path(SAVED_OBJECTS, "prot_log2_filtered_age_normalized.rds"), producer = prot_producer)
+prot_metadata <- read_required(file.path(SAVED_OBJECTS, "metadata_proteomics_complete.rds"), producer = prot_producer)
+prot_res_4yo  <- read_required(file.path(SAVED_OBJECTS, "prot_4yo_results_age_normalized.rds"), producer = prot_producer)
+prot_res_old  <- read_required(file.path(SAVED_OBJECTS, "prot_old_results_age_normalized.rds"), producer = prot_producer)
+
+## ---- Validation ----
+val_producer <- "06_validation/validation_correlations.Rmd"
+qpcr_validation     <- read_required(file.path(SAVED_OBJECTS, "qpcr_validation_results.rds"), producer = val_producer)
+qpcr_7yo_validation <- read_required(file.path(SAVED_OBJECTS, "qpcr_7yo_validation_results.rds"), producer = val_producer)
+rna_prot_nes        <- read_required(file.path(SAVED_OBJECTS, "rna_prot_pathway_nes_correlation.rds"), producer = val_producer)
+if (is.null(rna_prot_nes$combined_all)) {
+  stop("rna_prot_pathway_nes_correlation.rds has no combined_all element (every pathway tested ",
+       "in both datasets, the data of Fig. S4C). Re-run ", val_producer, ".")
+}
+
+## ---- GSEA ----
+## Panels D and E draw the KEGG human results of the four core comparisons. They are
+## flattened here from the nested master (database, dataset, comparison) into one row
+## per pathway and comparison. The master holds the gene sets that passed
+## p.adjust <= 0.05, so both panels show significant pathways only and a cell without
+## a dot is a pathway that was not significant in that comparison. The explicit filter
+## below restates that rule, so the panels do not change if the master is ever
+## pointed at the unfiltered companion object.
+gsea_master <- read_required(file.path(GSEA_DIR, "GSEA_master_results.rds"),
+                             producer = "04_gsea/gsea_main.Rmd")
+if (is.null(gsea_master$kegg_human)) stop("GSEA_master_results.rds has no kegg_human slot")
+
+flatten_gsea_result <- function(res, dataset, comparison) {
+  if (!inherits(res, "gseaResult")) {
+    stop("gsea_master$kegg_human$", dataset, "$", comparison, " is not a gseaResult")
+  }
+  df <- as.data.frame(res@result)
+  data.frame(
+    Pathway_ID   = as.character(df$ID),
+    Pathway_Name = as.character(df$Description),
+    Dataset      = dataset,
+    Comparison   = comparison,
+    Database     = "KEGG",
+    Organism     = "human",
+    NES          = df$NES,
+    pvalue       = df$pvalue,
+    p.adjust     = df$p.adjust,
+    setSize      = df$setSize,
+    stringsAsFactors = FALSE
+  )
+}
+
+kegg_human_flat <- dplyr::bind_rows(lapply(names(gsea_master$kegg_human), function(dataset) {
+  dplyr::bind_rows(lapply(names(gsea_master$kegg_human[[dataset]]), function(comparison) {
+    flatten_gsea_result(gsea_master$kegg_human[[dataset]][[comparison]], dataset, comparison)
+  }))
+})) %>%
+  dplyr::mutate(Dataset_Comparison = paste(Dataset, Comparison, sep = "_")) %>%
+  dplyr::filter(!is.na(p.adjust), p.adjust <= 0.05)
+if (nrow(kegg_human_flat) == 0) stop("No KEGG human GSEA rows in GSEA_master_results.rds")
+
+## ---- What was loaded ----
+loaded <- data.frame(
+  object = c("results_4yo", "results_8yo", "results_all", "results_wt_aging",
+             "results_tg_progression", "results_interaction", "prot_log2 (proteins)",
+             "prot_res_4yo", "prot_res_old", "kegg_human_flat"),
+  rows = c(nrow(results_4yo), nrow(results_8yo), nrow(results_all), nrow(results_wt_aging),
+           nrow(results_tg_progression), nrow(results_interaction), nrow(prot_log2),
+           nrow(prot_res_4yo), nrow(prot_res_old), nrow(kegg_human_flat))
+)
+print(loaded)
+message(sprintf("dds_all %d samples, prot_log2 %d samples. qPCR 8y r = %.3f (%d genes), qPCR 7y r = %.3f (%d genes), pathway NES over every pathway tested in both datasets r = %.3f (%d pathways). KEGG human comparisons: %s",
+                ncol(dds_all), ncol(prot_log2),
+                qpcr_validation$correlation$pearson_r, qpcr_validation$correlation$n_genes,
+                qpcr_7yo_validation$correlation$pearson_r, qpcr_7yo_validation$correlation$n_genes,
+                rna_prot_nes$combined_all$pearson_r, rna_prot_nes$combined_all$n_pathways,
+                paste(unique(kegg_human_flat$Dataset_Comparison), collapse = ", ")))
+```
+
+# 3. DEG counts per comparison
+
+```{r deg_summary}
+count_degs <- function(results_df, comparison_name) {
+  sig <- results_df %>%
+    dplyr::filter(!is.na(padj) & padj < 0.05)
+
+  up <- sum(sig$log2FoldChange > 0, na.rm = TRUE)
+  down <- sum(sig$log2FoldChange < 0, na.rm = TRUE)
+  total <- up + down
+
+  data.frame(
+    Comparison = comparison_name,
+    Up = up,
+    Down = down,
+    Total = total,
+    stringsAsFactors = FALSE
+  )
+}
+
+## The Comparison keys are the internal names, the display labels are set in Panel B.
+deg_summary <- bind_rows(
+  count_degs(results_4yo, "4yo TG vs WT"),
+  count_degs(results_8yo, "8yo TG vs WT"),
+  count_degs(results_all, "All TG vs WT"),
+  count_degs(results_wt_aging, "WT Aging"),
+  count_degs(results_tg_progression, "TG Progression"),
+  count_degs(results_interaction, "Interaction")
+)
+
+message("DEGs at FDR < 0.05 per comparison")
+print(deg_summary)
+
+saveRDS(deg_summary, file.path(FIG1_DATA, "fig1_deg_summary.rds"))
+write.csv(deg_summary, file.path(FIG1_DATA, "fig1_deg_summary.csv"), row.names = FALSE)
+message("Wrote fig1_deg_summary.rds and .csv to ", FIG1_DATA)
+```
+
+# 4. Figure 2B, DEG bar plot
+
+```{r fig2b_deg_barplot, fig.width=8, fig.height=5}
+## Horizontal diverging bar plot of the DEG counts, without the pooled "All" contrast
+## and without the interaction. Display labels say TgHD as the text does, the keys on
+## the left are the internal comparison names of deg_summary.
+deg_plot_data <- deg_summary %>%
+  dplyr::filter(!Comparison %in% c("All TG vs WT", "Interaction")) %>%
+  dplyr::mutate(
+    Down_neg = -Down,
+    Comparison = dplyr::recode(Comparison,
+      "4yo TG vs WT"   = "TgHD vs WT (4y)",
+      "8yo TG vs WT"   = "TgHD vs WT (8y)",
+      "TG Progression"  = "TgHD 8y vs 4y",
+      "WT Aging"        = "WT 8y vs 4y"
+    ),
+    Comparison = factor(Comparison, levels = c(
+      "WT 8y vs 4y",
+      "TgHD 8y vs 4y",
+      "TgHD vs WT (8y)",
+      "TgHD vs WT (4y)"
+    ))
+  ) %>%
+  dplyr::arrange(Comparison)
+
+deg_long <- deg_plot_data %>%
+  dplyr::select(Comparison, Up, Down_neg) %>%
+  tidyr::pivot_longer(
+    cols = c(Up, Down_neg),
+    names_to = "Direction",
+    values_to = "Count"
+  ) %>%
+  dplyr::mutate(
+    Direction = ifelse(Direction == "Up", "Up", "Down"),
+    Direction = factor(Direction, levels = c("Down", "Up"))
+  )
+
+## Count labels sit inside a bar when the bar is at least 30 percent of the longest
+## bar in its direction, otherwise just outside it.
+max_up <- max(deg_long$Count[deg_long$Direction == "Up"], na.rm = TRUE)
+max_down <- abs(min(deg_long$Count[deg_long$Direction == "Down"], na.rm = TRUE))
+
+inside_threshold_up <- max_up * 0.30
+inside_threshold_down <- max_down * 0.30
+
+## Label position offsets
+inside_offset <- 80
+outside_offset <- 30
+
+labels_up_inside <- deg_long %>%
+  dplyr::filter(Direction == "Up" & Count >= inside_threshold_up)
+
+labels_up_outside <- deg_long %>%
+  dplyr::filter(Direction == "Up" & Count < inside_threshold_up & Count > 0)
+
+labels_down_inside <- deg_long %>%
+  dplyr::filter(Direction == "Down" & abs(Count) >= inside_threshold_down)
+
+labels_down_outside <- deg_long %>%
+  dplyr::filter(Direction == "Down" & abs(Count) < inside_threshold_down & Count < 0)
+
+p_deg_bar <- ggplot(deg_long, aes(x = Count, y = Comparison, fill = Direction)) +
+  geom_col(width = 0.5, color = "white", linewidth = 0.3) +
+  geom_vline(xintercept = 0, color = "black", linewidth = 0.5) +
+
+  ## Labels for UPREGULATED - inside (white text)
+  geom_text(
+    data = labels_up_inside,
+    aes(x = Count - inside_offset, label = Count),
+    hjust = 1, size = 2.5, fontface = "bold", color = "white"
+  ) +
+  ## Labels for UPREGULATED - outside (dark text)
+  geom_text(
+    data = labels_up_outside,
+    aes(x = Count + outside_offset, label = Count),
+    hjust = 0, size = 2.5, fontface = "bold", color = "grey30"
+  ) +
+
+  ## Labels for DOWNREGULATED - inside (white text)
+  geom_text(
+    data = labels_down_inside,
+    aes(x = Count + inside_offset, label = abs(Count)),
+    hjust = 0, size = 2.5, fontface = "bold", color = "white"
+  ) +
+  ## Labels for DOWNREGULATED - outside (dark text)
+  geom_text(
+    data = labels_down_outside,
+    aes(x = Count - outside_offset, label = abs(Count)),
+    hjust = 1, size = 2.5, fontface = "bold", color = "grey30"
+  ) +
+
+  ## Colors
+  scale_fill_manual(
+    values = c("Down" = "#2166AC", "Up" = "#B2182B"),
+    labels = c("Down" = "Downregulated", "Up" = "Upregulated")
+  ) +
+  scale_x_continuous(
+    labels = function(x) abs(x),
+    expand = expansion(mult = c(0.08, 0.08))
+  ) +
+  scale_y_discrete(expand = expansion(add = 0.3)) +
+  labs(
+    x = "Number of DEGs",
+    y = NULL,
+    fill = NULL
+  ) +
+  theme_minimal(base_size = 8) +
+  theme(
+    legend.position = "bottom",
+    legend.margin = margin(t = -2, b = 0),
+    legend.key.size = unit(0.4, "cm"),
+    legend.text = element_text(size = TEXT_PT),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_line(color = "grey90", linewidth = 0.3),
+    axis.text.y = element_text(size = TEXT_PT, face = "bold", color = "black"),
+    axis.text.x = element_text(size = TEXT_PT, color = "black"),
+    axis.title.x = element_text(size = TEXT_PT),
+    plot.margin = margin(t = 4, r = 8, b = 4, l = 4)
+  )
+
+print(p_deg_bar)
+
+## The panel uses theme_minimal, so its PDF background is transparent and only the
+## PNG gets a white one. save_panel() gives both files the same background, so the
+## two saves are written out here. Same geometry in both folders, the compiler
+## reads FIG_MANU_MAIN.
+for (d in c(FIG1_OUTPUT, FIG_MANU_MAIN)) {
+  ggsave(file.path(d, paste0("fig1_panelB_DEG_barplot_", script_name, ".pdf")),
+         p_deg_bar, width = 4.5, height = 1.5, device = "pdf")
+  ggsave(file.path(d, paste0("fig1_panelB_DEG_barplot_", script_name, ".png")),
+         p_deg_bar, width = 4.5, height = 1.5, dpi = 300, bg = "white")
+}
+message("Wrote fig1_panelB_DEG_barplot_", script_name, " (4.5 x 1.5 in) to FIG1_OUTPUT and FIG_MANU_MAIN")
+```
+
+# 5. Figure 2C, volcano plots at 4 and 8 years
+
+```{r fig2c_volcano_combined, fig.width=12, fig.height=6}
+prepare_volcano <- function(results_df, comparison_name) {
+  results_df %>%
+    dplyr::filter(!is.na(pvalue)) %>%
+    dplyr::mutate(
+      neg_log10_p = -log10(pvalue),
+      Significance = dplyr::case_when(
+        padj < 0.05 & abs(log2FoldChange) >= 1 ~ "FDR < 0.05 & |FC| >= 2",
+        padj < 0.05 ~ "FDR < 0.05",
+        TRUE ~ "Not significant"
+      ),
+      Comparison = comparison_name
+    )
+}
+
+volcano_4yo <- prepare_volcano(results_4yo, "4yo TG vs WT")
+volcano_8yo <- prepare_volcano(results_8yo, "8yo TG vs WT")
+
+## Shared axis limits so the two ages are comparable
+xlim_shared <- range(c(volcano_4yo$log2FoldChange, volcano_8yo$log2FoldChange), na.rm = TRUE)
+xlim_shared <- c(floor(xlim_shared[1]), ceiling(xlim_shared[2]))
+
+ylim_shared <- c(0, max(c(volcano_4yo$neg_log10_p, volcano_8yo$neg_log10_p), na.rm = TRUE) * 1.05)
+
+message(sprintf("Fig. 2C shared limits: log2FC %s to %s, -log10 p 0 to %.1f",
+                xlim_shared[1], xlim_shared[2], ylim_shared[2]))
+
+## curated_genes: gene symbols that are always labelled when significant
+## label_top: number of further top-scoring genes that are labelled
+create_volcano <- function(data, title, xlim, ylim, label_top = 10,
+                           curated_genes = NULL) {
+
+  ## Define colors (no "Not tested" category)
+  sig_colors <- c(
+    "FDR < 0.05 & |FC| >= 2" = COL_UP,
+    "FDR < 0.05" = "#FDAE61",
+    "Not significant" = COL_NONSIG
+  )
+
+  ## The point cloud keeps every Ensembl gene. The label candidates carry one Ensembl
+  ## ID per gene symbol (gene_symbol_dedup.R), so a duplicated symbol is labelled at
+  ## its preferred copy and cannot occupy two label slots.
+  label_pool <- drop_duplicate_symbol_copies(data, what = paste(title, "labels"))
+
+  ## --- Gene labeling: curated list + auto top genes ---
+  ## 1. Always include curated (hand-picked) genes if significant
+  curated_df <- NULL
+  if (!is.null(curated_genes) && length(curated_genes) > 0) {
+    curated_df <- label_pool %>%
+      dplyr::filter(
+        gene_symbol %in% curated_genes,
+        padj < 0.05,
+        !is.na(gene_symbol)
+      )
+  }
+
+  ## 2. Auto-select top genes by composite score, excluding curated
+  auto_genes <- label_pool %>%
+    dplyr::filter(
+      padj < 0.05,
+      !is.na(gene_symbol),
+      gene_symbol != "",
+      gene_symbol != "NA_symbol"
+    )
+  if (!is.null(curated_df) && nrow(curated_df) > 0) {
+    auto_genes <- auto_genes %>%
+      dplyr::filter(!gene_symbol %in% curated_df$gene_symbol)
+  }
+  auto_genes <- auto_genes %>%
+    dplyr::mutate(score = abs(log2FoldChange) * neg_log10_p) %>%
+    dplyr::arrange(desc(score)) %>%
+    dplyr::slice_head(n = label_top)
+
+  ## Combine
+  top_genes <- dplyr::bind_rows(curated_df, auto_genes) %>%
+    dplyr::distinct(gene_symbol, .keep_all = TRUE)
+
+  p <- ggplot(data, aes(x = log2FoldChange, y = neg_log10_p)) +
+    geom_point(
+      aes(color = Significance),
+      alpha = 0.6, size = 1
+    ) +
+    scale_color_manual(values = sig_colors, drop = TRUE) +
+    ## Threshold lines
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey40", linewidth = 0.3) +
+    geom_vline(xintercept = c(-1, 1), linetype = "dashed", color = "grey40", linewidth = 0.3) +
+    ## Gene labels (curated + auto top genes)
+    geom_text_repel(
+      data = top_genes,
+      aes(label = gene_symbol),
+      size = LABEL_VOLCANO_SIZE, seed = 42,
+      max.overlaps = 25,
+      box.padding = 0.35,
+      point.padding = 0.2,
+      segment.color = "grey50",
+      segment.size = 0.3,
+      min.segment.length = 0.2
+    ) +
+    ## Fixed scales
+    coord_cartesian(xlim = xlim, ylim = ylim) +
+    labs(
+      title = title,
+      x = expression(log[2]~"Fold Change"),
+      y = expression(-log[10]~"(p-value)"),
+      color = NULL
+    ) +
+    theme_manuscript(base_size = 10) +
+    theme(
+      legend.position = "bottom",
+      plot.title = element_text(size = TITLE_PT, hjust = 0.5)
+    ) +
+    guides(color = guide_legend(nrow = 2, override.aes = list(size = 3, alpha = 1)))
+
+  return(p)
+}
+
+## HD-relevant genes labelled on the 8y volcano whenever they are significant
+hd_genes_8yo <- c("S100A4", "DRD1", "DRD2", "PPP1R1B", "HOMER1", "BOK", "RELN", "RBFOX3")
+
+## Titles carry no counts, the DEG numbers are in Panel B and in the text.
+volcano_p_4yo <- create_volcano(volcano_4yo, "TgHD vs WT (4y)",
+                                xlim_shared, ylim_shared, label_top = 7)
+volcano_p_8yo <- create_volcano(volcano_8yo, "TgHD vs WT (8y)",
+                                xlim_shared, ylim_shared, label_top = 10,
+                                curated_genes = hd_genes_8yo)
+
+## Combine side by side
+p_volcano_combined <- volcano_p_4yo + volcano_p_8yo +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+
+print(p_volcano_combined)
+
+save_panel(p_volcano_combined, "fig1_panelC_volcano_combined", c(FIG1_OUTPUT, FIG_MANU_MAIN),
+           width = 12, height = 6)
+```
+
+# 6. Figure 2D, KEGG neurodegenerative disease pathways
+
+```{r fig2d_kegg_neurodegeneration, fig.width=5, fig.height=4}
+## Dot heatmap of the seven KEGG neurodegenerative disease pathways over the four core
+## comparisons. The protein layer is the age-normalised proteomics (prot_agenorm), the
+## same source as the pathway panels of figures 3 to 8. Column labels follow the
+## manuscript (4y, 8y for RNA, 4y, 7-8y for the proteome).
+kegg_comp_map <- c("rnaseq_4yo" = "rnaseq_4yo", "prot_agenorm_4yo" = "prot_4yo",
+                   "rnaseq_8yo" = "rnaseq_8yo", "prot_agenorm_old" = "prot_8yo")
+
+kegg_all <- kegg_human_flat %>%
+  dplyr::filter(Database == "KEGG", Organism == "human",
+                tolower(Dataset_Comparison) %in% names(kegg_comp_map)) %>%
+  dplyr::mutate(
+    Description = Pathway_Name,
+    comparison  = unname(kegg_comp_map[tolower(Dataset_Comparison)])
+  )
+
+## Define pathways
+neuro_disease_pathways <- c(
+  "Huntington disease",
+  "Parkinson disease",
+  "Alzheimer disease",
+  "Pathways of neurodegeneration - multiple diseases",
+  "Amyotrophic lateral sclerosis",
+  "Prion disease",
+  "Spinocerebellar ataxia"
+)
+
+## Prepare data
+kegg_neuro <- kegg_all %>%
+  dplyr::filter(Description %in% neuro_disease_pathways) %>%
+  dplyr::mutate(
+    pathway = Description,
+    pathway_short = gsub(" - multiple diseases", "", pathway),
+    Plot_Column = dplyr::case_when(
+      comparison == "rnaseq_4yo" ~ "RNA 4y",
+      comparison == "prot_4yo"   ~ "Prot 4y",
+      comparison == "rnaseq_8yo" ~ "RNA 8y",
+      comparison == "prot_8yo"   ~ "Prot 7-8y",
+      TRUE ~ comparison
+    ),
+    Plot_Column = factor(Plot_Column, levels = c("RNA 4y", "Prot 4y", "RNA 8y", "Prot 7-8y")),
+    ## Significance
+    Significant = p.adjust < 0.05,
+    neg_log_fdr = -log10(p.adjust + 1e-10),
+    neg_log_fdr = pmin(neg_log_fdr, 10),
+    Direction = ifelse(NES > 0, "Up", "Down")
+  )
+if (nrow(kegg_neuro) == 0) {
+  stop("Panel D: none of the seven neurodegenerative disease pathways is in the KEGG human results")
+}
+message(sprintf("Panel D: %d rows, %d pathways, comparisons %s",
+                nrow(kegg_neuro), dplyr::n_distinct(kegg_neuro$pathway_short),
+                paste(sort(unique(as.character(kegg_neuro$Plot_Column))), collapse = ", ")))
+
+## Order pathways by mean |NES|
+pathway_order <- kegg_neuro %>%
+  dplyr::group_by(pathway_short) %>%
+  dplyr::summarise(mean_nes = mean(abs(NES), na.rm = TRUE), .groups = "drop") %>%
+  dplyr::arrange(desc(mean_nes)) %>%
+  dplyr::pull(pathway_short)
+
+kegg_neuro <- kegg_neuro %>%
+  dplyr::mutate(pathway_short = factor(pathway_short, levels = rev(pathway_order)))
+
+n_pathways <- length(unique(kegg_neuro$pathway_short))
+
+## Dot size is sqrt(-log10 FDR) through the shared helper, so the FDR legend reads
+## the same as in every other dot heatmap.
+kegg_neuro <- kegg_neuro %>%
+  dplyr::mutate(size_val = dothm_sqrt_size(p.adjust))
+
+sig_data <- kegg_neuro %>% dplyr::filter(Significant)
+
+## Build plot (NES colorbar + sqrt(FDR) size, as the other dot heatmaps)
+p_kegg <- ggplot(kegg_neuro, aes(x = Plot_Column, y = pathway_short))
+
+## Thin horizontal grid lines
+p_kegg <- p_kegg + geom_segment(
+  data = data.frame(pathway_short = factor(pathway_order, levels = rev(pathway_order))),
+  aes(x = 0.6, xend = 4.4, y = pathway_short, yend = pathway_short),
+  color = "grey85", linewidth = 0.15,
+  inherit.aes = FALSE
+)
+
+## Single point layer with continuous NES color
+if (nrow(sig_data) > 0) {
+  p_kegg <- p_kegg + geom_point(
+    data = sig_data,
+    aes(color = NES, size = size_val),
+    shape = 16, na.rm = TRUE
+  )
+}
+
+## Non-significant rows, if the source ever carries any, as small open grey dots.
+## The master holds significant gene sets only, so this layer is empty today.
+nonsig_data <- kegg_neuro %>% dplyr::filter(!Significant)
+if (nrow(nonsig_data) > 0) {
+  p_kegg <- p_kegg + geom_point(
+    data = nonsig_data,
+    aes(x = Plot_Column, y = pathway_short),
+    color = "grey80", size = 0.8, shape = 1,
+    inherit.aes = FALSE
+  )
+}
+
+## Shared NES colour bar (limits +-2.5) and FDR size legend from dot_heatmap_aesthetics.R
+p_kegg <- p_kegg +
+  dothm_nes_scale() +
+  dothm_size_scale(range = c(1.0, 3.5)) +
+  scale_x_discrete(drop = FALSE, expand = expansion(add = 0.15)) +
+  scale_y_discrete(expand = expansion(add = 0.15))
+
+## Vertical separator between age groups
+p_kegg <- p_kegg + geom_vline(xintercept = 2.5, linetype = "dashed", color = "grey70", linewidth = 0.4)
+
+## Column headers, the same sizes as create_gsea_dot_heatmap() (3.0 and 2.9 mm)
+header_y1 <- n_pathways + 1.0
+header_y2 <- n_pathways + 0.5
+
+p_kegg <- p_kegg +
+  annotate("text", x = 1.5, y = header_y1, label = "4y", size = 3.0, fontface = "bold") +
+  annotate("text", x = 3.5, y = header_y1, label = "8y / 7-8y", size = 3.0, fontface = "bold") +
+  annotate("text", x = 1, y = header_y2, label = "RNA", size = 2.9) +
+  annotate("text", x = 2, y = header_y2, label = "Prot", size = 2.9) +
+  annotate("text", x = 3, y = header_y2, label = "RNA", size = 2.9) +
+  annotate("text", x = 4, y = header_y2, label = "Prot", size = 2.9)
+
+## Theme shared with the other hand-built dot heatmaps (11 pt labels, 12 pt title)
+p_kegg <- p_kegg +
+  labs(title = "KEGG neurodegenerative disease pathways", x = NULL, y = NULL) +
+  dothm_theme(base_size = 9) +
+  theme(plot.margin = margin(t = 10, r = 4, b = 2, l = 4)) +
+  coord_cartesian(clip = "off", xlim = c(0.5, 4.5), ylim = c(0.3, n_pathways + 1.5))
+
+print(p_kegg)
+
+## Canvas: label column from the longest pathway name at 11 pt, four data
+## columns, legend. Same helper as every other dot heatmap.
+.kd <- dothm_dims(n_pathways, 4, labels = pathway_order, label_w = 2.0)
+plot_width  <- .kd$width
+plot_height <- .kd$height
+
+## theme_minimal: transparent PDF, white PNG, see Panel B.
+for (d in c(FIG1_OUTPUT, FIG_MANU_MAIN)) {
+  ggsave(file.path(d, "fig1_panelD_KEGG_neurodegen.pdf"),
+         p_kegg, width = plot_width, height = plot_height, device = "pdf")
+  ggsave(file.path(d, "fig1_panelD_KEGG_neurodegen.png"),
+         p_kegg, width = plot_width, height = plot_height, dpi = 300, bg = "white")
+}
+message(sprintf("Wrote fig1_panelD_KEGG_neurodegen (%.2f x %.2f in) to FIG1_OUTPUT and FIG_MANU_MAIN",
+                plot_width, plot_height))
+```
+
+# 7. Figure 2E, top KEGG pathways
+
+```{r fig2e_top_kegg_pathways}
+## Overview of the strongest KEGG pathways across the four core comparisons, drawn with
+## the shared builder so it matches every other dot heatmap. This is the unreduced
+## overview panel, no redundancy reduction and no theme filter are applied to it.
+panelE_databases <- c("KEGG")   # any of KEGG, GO_BP, GO_CC, Reactome
+panelE_fdr       <- 0.05        # significance cutoff
+panelE_nes_min   <- 0           # keep |NES| >= this (0 = no NES filter)
+panelE_top_n     <- 20          # number of pathway rows
+
+## The per-omics GSEA (RNA on its own ranked list, protein on its own) merged into
+## RNA and Prot columns. There is no combined-statistic GSEA in the pipeline.
+panelE_pub_mapping <- c("rnaseq_4yo" = "RNA_4yo", "prot_agenorm_4yo" = "Prot_4yo",
+                        "rnaseq_8yo" = "RNA_8yo", "prot_agenorm_old" = "Prot_8yo")
+
+panelE_tab <- kegg_human_flat %>%
+  dplyr::filter(Organism == "human") %>%
+  dplyr::mutate(dc = tolower(Dataset_Comparison)) %>%
+  dplyr::filter(dc %in% names(panelE_pub_mapping)) %>%
+  dplyr::mutate(
+    Plot_Column = factor(panelE_pub_mapping[dc],
+                         levels = c("RNA_4yo", "Prot_4yo", "RNA_8yo", "Prot_8yo")),
+    Significant = p.adjust < panelE_fdr & !is.na(p.adjust)) %>%
+  dplyr::filter(Database %in% panelE_databases)
+if (panelE_nes_min > 0)
+  panelE_tab <- panelE_tab %>% dplyr::filter(abs(NES) >= panelE_nes_min | !Significant)
+
+## Selection rule. A pathway is eligible when it is significant in at least two of the
+## four datasets, so a strong single-layer hit is kept but single-layer noise does not
+## dominate. Eligible pathways are ranked by their strongest single-dataset |NES| among
+## the significant cells (not by breadth). This bypasses the builder's own
+## n_sig/mean_sig ranking, the builder receives the pre-selected list and renders it.
+panelE_min_n_sig <- 2
+
+panelE_pathway_rank <- panelE_tab %>%
+  dplyr::group_by(Pathway_Name) %>%
+  dplyr::summarise(
+    n_sig   = sum(Significant, na.rm = TRUE),
+    max_NES = max(abs(NES[Significant]), na.rm = TRUE),   # abs, sig rows only
+    .groups = "drop"
+  ) %>%
+  dplyr::filter(n_sig >= panelE_min_n_sig, is.finite(max_NES)) %>%
+  dplyr::arrange(dplyr::desc(max_NES)) %>%
+  dplyr::slice_head(n = panelE_top_n)
+if (nrow(panelE_pathway_rank) == 0) {
+  stop("Panel E: no KEGG pathway is significant in >= ", panelE_min_n_sig, " datasets")
+}
+
+message(sprintf("Panel E: %d pathways significant in >= %d of 4 datasets, ranked by max |NES|",
+                nrow(panelE_pathway_rank), panelE_min_n_sig))
+
+panelE_tab <- panelE_tab %>%
+  dplyr::filter(Pathway_Name %in% panelE_pathway_rank$Pathway_Name)
+
+## The title names the database only. The selection rule is stated in the Fig. 2
+## legend and in the Methods, not on the panel.
+p_panelE <- create_gsea_dot_heatmap(
+  panelE_tab,
+  title    = paste("Top", paste(panelE_databases, collapse = " + "), "pathways"),
+  subtitle = NULL,
+  max_pathways = nrow(panelE_pathway_rank),   # exactly the pre-selected set
+  show_db_strip = FALSE, show_db_legend = TRUE)
+
+lv <- levels(p_panelE$data$Pathway_Name_Clean)
+d  <- dothm_dims(length(lv), 4, labels = lv)
+## theme_minimal inside the builder: transparent PDF, white PNG, see Panel B.
+for (out_dir in c(FIG1_OUTPUT, FIG_MANU_MAIN)) {
+  ggsave(file.path(out_dir, "fig1_panelE_top_KEGG_pathways.pdf"),
+         p_panelE, width = d$width, height = d$height, device = "pdf")
+  ggsave(file.path(out_dir, "fig1_panelE_top_KEGG_pathways.png"),
+         p_panelE, width = d$width, height = d$height, dpi = 300, bg = "white")
+}
+message(sprintf("Wrote fig1_panelE_top_KEGG_pathways, %d rows, %s, to FIG1_OUTPUT and FIG_MANU_MAIN",
+                length(lv), paste(panelE_databases, collapse = "+")))
+print(p_panelE)
+```
+
+# 8. Supplementary Figure S1, PCA
+
+```{r supp_s1_pca, fig.width=8, fig.height=6}
+## ---- RNA-seq PCAs, prcomp on the VST counts ----
+vst_all <- vst(dds_all, blind = TRUE)
+vst_counts <- assay(vst_all)
+
+rna_metadata <- as.data.frame(colData(dds_all))
+
+## shape_by_age = TRUE draws age as point shape (the all-sample panel). The single-age
+## panels have no age shape and use a slightly larger point.
+create_rna_pca <- function(counts_matrix, metadata, samples = NULL, title, subtitle,
+                           shape_by_age = TRUE) {
+  if (!is.null(samples)) {
+    counts_matrix <- counts_matrix[, samples]
+    metadata <- metadata[samples, ]
+  }
+  pca_result <- prcomp(t(counts_matrix), center = TRUE, scale. = FALSE)
+  var_explained <- round(100 * (pca_result$sdev^2 / sum(pca_result$sdev^2)))
+  pca_df <- data.frame(
+    PC1 = pca_result$x[, 1],
+    PC2 = pca_result$x[, 2],
+    sample = rownames(pca_result$x)
+  )
+  pca_df$genotype <- factor(metadata$genotype, levels = c("wt", "tg"), labels = c("WT", "TgHD"))
+  pca_df$age_group <- factor(metadata$age_group, levels = c("4yo", "8yo"), labels = c("4 years", "8 years"))
+
+  ## Colour-blind safe genotype pair (GENOTYPE_COLORS in _common_theme.R), alpha so
+  ## overlapping points show.
+  p <- ggplot(pca_df, aes(x = PC1, y = PC2))
+  if (shape_by_age) {
+    p <- p +
+      geom_point(aes(color = genotype, shape = age_group), size = 3.5, alpha = PCA_POINT_ALPHA) +
+      scale_color_manual(values = GENOTYPE_COLORS, name = "Genotype") +
+      scale_shape_manual(values = c("4 years" = 16, "8 years" = 17), name = "Age")
+  } else {
+    p <- p +
+      geom_point(aes(color = genotype), size = 4, alpha = PCA_POINT_ALPHA) +
+      scale_color_manual(values = GENOTYPE_COLORS, name = "Genotype")
+  }
+  p <- p +
+    labs(
+      title = title, subtitle = subtitle,
+      x = paste0("PC1 (", var_explained[1], "% variance)"),
+      y = paste0("PC2 (", var_explained[2], "% variance)")
+    ) +
+    theme_manuscript_compact(base_size = 9) +
+    theme(legend.position = "right")
+
+  return(list(plot = p, pca_df = pca_df, var_explained = var_explained))
+}
+
+## PCA 1: All samples
+pca_all <- create_rna_pca(vst_counts, rna_metadata, NULL,
+                           "RNA-seq PCA", "All samples")
+print(pca_all$plot)
+
+## PCA 2: 4yo only
+samples_4yo <- rownames(rna_metadata)[rna_metadata$age_group == "4yo"]
+pca_4yo <- create_rna_pca(vst_counts, rna_metadata, samples_4yo,
+                           "RNA-seq PCA: 4-year-old", "TgHD vs WT",
+                           shape_by_age = FALSE)
+print(pca_4yo$plot)
+
+## PCA 3: 8yo only
+samples_8yo <- rownames(rna_metadata)[rna_metadata$age_group == "8yo"]
+pca_8yo <- create_rna_pca(vst_counts, rna_metadata, samples_8yo,
+                           "RNA-seq PCA: 8-year-old", "TgHD vs WT",
+                           shape_by_age = FALSE)
+print(pca_8yo$plot)
+
+## ---- Proteomics PCA, the same age-normalised matrix as the DAP analysis ----
+prot_pca_data <- prot_log2[complete.cases(prot_log2), ]
+
+prot_pca <- prcomp(t(prot_pca_data), center = TRUE, scale. = TRUE)
+prot_var <- round(100 * (prot_pca$sdev^2 / sum(prot_pca$sdev^2)))
+
+prot_pca_df <- data.frame(
+  PC1 = prot_pca$x[, 1],
+  PC2 = prot_pca$x[, 2],
+  sample = rownames(prot_pca$x),
+  stringsAsFactors = FALSE
+)
+
+## Metadata rows in the order of the PCA samples. The proteomics DE script already
+## checks that every matrix column has a metadata row, so a miss here is an error.
+stopifnot("sample_id" %in% names(prot_metadata))
+match_idx <- match(prot_pca_df$sample, prot_metadata$sample_id)
+if (anyNA(match_idx)) {
+  stop("Proteomics PCA: samples without a metadata row: ",
+       paste(prot_pca_df$sample[is.na(match_idx)], collapse = ", "))
+}
+prot_pca_df <- cbind(prot_pca_df, prot_metadata[match_idx, , drop = FALSE])
+
+## Standardize genotype and age
+geno_col <- names(prot_pca_df)[tolower(names(prot_pca_df)) == "genotype"][1]
+prot_pca_df$Genotype <- gsub("wt|WT", "WT", gsub("tg|TG|Tg", "TgHD", prot_pca_df[[geno_col]]))
+prot_pca_df$Genotype <- factor(prot_pca_df$Genotype, levels = c("WT", "TgHD"))
+
+age_col <- names(prot_pca_df)[tolower(names(prot_pca_df)) %in%
+                                c("age_category_precise", "age_years", "age_group")][1]
+if (is.numeric(prot_pca_df[[age_col]])) {
+  prot_pca_df$Age_Group <- ifelse(prot_pca_df[[age_col]] < 6, "Young (4yo)", "Old (7-8yo)")
+} else {
+  prot_pca_df$Age_Group <- ifelse(grepl("4", prot_pca_df[[age_col]]), "Young (4yo)", "Old (7-8yo)")
+}
+prot_pca_df$Age_Group <- factor(prot_pca_df$Age_Group, levels = c("Young (4yo)", "Old (7-8yo)"))
+
+message(sprintf("Proteomics PCA: %d of %d proteins complete, %d samples, genotype %s, age %s",
+                nrow(prot_pca_data), nrow(prot_log2), nrow(prot_pca_df),
+                paste(names(table(prot_pca_df$Genotype)), table(prot_pca_df$Genotype), collapse = " / "),
+                paste(names(table(prot_pca_df$Age_Group)), table(prot_pca_df$Age_Group), collapse = " / ")))
+
+## Plot
+p_prot_pca <- ggplot(prot_pca_df, aes(x = PC1, y = PC2)) +
+  geom_point(aes(color = Genotype, shape = Age_Group), size = 3.5, alpha = PCA_POINT_ALPHA) +
+  scale_color_manual(values = GENOTYPE_COLORS, name = "Genotype") +
+  scale_shape_manual(values = c("Young (4yo)" = 16, "Old (7-8yo)" = 17), name = "Age") +
+  labs(
+    title = "Proteomics PCA",
+    subtitle = "All samples",
+    x = paste0("PC1 (", prot_var[1], "% variance)"),
+    y = paste0("PC2 (", prot_var[2], "% variance)")
+  ) +
+  theme_manuscript_compact(base_size = 9) +
+  theme(legend.position = "right")
+
+print(p_prot_pca)
+
+## ---- Save. The four single panels are by-products, the compiler reads the combined one. ----
+save_panel(pca_all$plot, "fig1_supp_PCA_RNAseq_all", FIG1_OUTPUT, width = 5.5, height = 4.4)
+save_panel(pca_4yo$plot, "fig1_supp_PCA_RNAseq_4yo", FIG1_OUTPUT, width = 5, height = 4.4)
+save_panel(pca_8yo$plot, "fig1_supp_PCA_RNAseq_8yo", FIG1_OUTPUT, width = 5, height = 4.4)
+save_panel(p_prot_pca, "fig1_supp_PCA_proteomics", FIG1_OUTPUT, width = 5.5, height = 4.4)
+
+## Combined panel (Supplementary Fig. S1)
+p_combined <- (pca_all$plot + pca_4yo$plot) / (pca_8yo$plot + p_prot_pca) +
+  plot_annotation(tag_levels = 'A') &
+  theme(plot.tag = element_text(size = 14, face = "bold"))
+
+save_panel(p_combined, "fig1_supp_PCA_combined", FIG1_OUTPUT, width = 10, height = 8.5)
+```
+
+# 9. Supplementary Figure S4, validation scatters
+
+All correlations are computed in 06_validation/validation_correlations.Rmd. This chunk
+only draws the saved objects.
+
+```{r supp_s4_validation_scatters}
+## ---- S4A, qPCR versus RNA-seq log2FC, 8 years, same animals ----
+qpcr_data <- qpcr_validation$merged_data
+
+r_val <- qpcr_validation$correlation$pearson_r
+p_val <- qpcr_validation$correlation$p_value
+n_val <- qpcr_validation$correlation$n_genes
+conc  <- qpcr_validation$correlation$concordance_pct
+
+p_qpcr <- ggplot(qpcr_data, aes(x = qpcr_log2FC, y = rnaseq_log2FC)) +
+  geom_hline(yintercept = 0, color = "grey80", linewidth = 0.3) +
+  geom_vline(xintercept = 0, color = "grey80", linewidth = 0.3) +
+  geom_smooth(method = "lm", se = TRUE, color = "grey40",
+              fill = "grey90", linewidth = 0.5) +
+  geom_point(color = "#2E86AB", size = 3, alpha = 0.6) +
+  ## gene names 7 pt (LABEL_SCATTER_SIZE), every label placed (max.overlaps = Inf)
+  geom_text_repel(aes(label = gene_symbol), size = LABEL_SCATTER_SIZE, seed = 42,
+                  max.overlaps = Inf, box.padding = 0.4, point.padding = 0.3,
+                  min.segment.length = 0, segment.size = 0.2,
+                  segment.color = "grey60") +
+  annotate("text", x = min(qpcr_data$qpcr_log2FC),
+           y = max(qpcr_data$rnaseq_log2FC),
+           label = sprintf("r = %.3f\np = %.1e\nn = %d genes\n%.0f%% concordant",
+                           r_val, p_val, n_val, conc),
+           hjust = 0, vjust = 1, size = pt_size(TEXT_PT), color = "black") +
+  labs(
+    title = "qPCR vs RNA-seq validation",
+    subtitle = "8-year TgHD vs WT",
+    x = expression("qPCR " * log[2] * " fold change"),
+    y = expression("RNA-seq " * log[2] * " fold change")
+  ) +
+  theme_manuscript_compact(base_size = 9) +
+  theme(legend.position = "none")
+
+print(p_qpcr)
+
+## ---- S4B, qPCR at 7 years (independent cohort) versus RNA-seq at 8 years ----
+qpcr_7yo_data <- qpcr_7yo_validation$merged_data
+
+## Animal counts are read from the data rather than typed into the subtitle, one
+## animal of the cohort was not measured.
+.p7 <- qpcr_7yo_validation$pig_level_data
+n_tg_7yo <- dplyr::n_distinct(.p7$pig[.p7$genotype == "TG"])
+n_wt_7yo <- dplyr::n_distinct(.p7$pig[.p7$genotype == "WT"])
+
+r_7yo  <- qpcr_7yo_validation$correlation$pearson_r
+p_7yo  <- qpcr_7yo_validation$correlation$p_value
+n_7yo  <- qpcr_7yo_validation$correlation$n_genes
+conc_7yo <- qpcr_7yo_validation$correlation$concordance_pct
+
+p_qpcr_7yo <- ggplot(qpcr_7yo_data, aes(x = qpcr_7yo_log2FC, y = rnaseq_log2FC)) +
+  geom_hline(yintercept = 0, color = "grey80", linewidth = 0.3) +
+  geom_vline(xintercept = 0, color = "grey80", linewidth = 0.3) +
+  geom_smooth(method = "lm", se = TRUE, color = "grey40",
+              fill = "grey90", linewidth = 0.5) +
+  geom_point(color = "#2E86AB", size = 3, alpha = 0.6) +
+  geom_text_repel(aes(label = gene_symbol), size = LABEL_SCATTER_SIZE, seed = 42,
+                  max.overlaps = Inf, box.padding = 0.4, point.padding = 0.3,
+                  min.segment.length = 0, segment.size = 0.2,
+                  segment.color = "grey60") +
+  annotate("text", x = min(qpcr_7yo_data$qpcr_7yo_log2FC),
+           y = max(qpcr_7yo_data$rnaseq_log2FC),
+           label = sprintf("r = %.3f\np = %.1e\nn = %d genes\n%.0f%% concordant",
+                           r_7yo, p_7yo, n_7yo, conc_7yo),
+           hjust = 0, vjust = 1, size = pt_size(TEXT_PT), color = "black") +
+  labs(
+    title = "qPCR (7yo) vs RNA-seq (8yo) validation",
+    subtitle = "Independent cohort (not sequenced)",
+    x = expression("qPCR 7yo " * log[2] * " fold change (TgHD vs WT)"),
+    y = expression("RNA-seq 8yo " * log[2] * " fold change (TgHD vs WT)")
+  ) +
+  theme_manuscript_compact(base_size = 9) +
+  theme(legend.position = "none")
+
+print(p_qpcr_7yo)
+
+save_panel(p_qpcr_7yo, "fig1_supp_validation_qPCR_7yo", FIG1_OUTPUT, width = 5.5, height = 5)
+
+## ---- S4C, pathway-level NES correlation, RNA versus protein ----
+## Every pathway tested in both datasets is plotted, not only those significant in
+## both. Selecting the significant-in-both set removes every NES near zero and leaves
+## four corners, which inflates Pearson r. The pathways significant in both stay
+## highlighted by database. The printed statistics are the r of the unselected set
+## and the sign concordance of the significant set. The data are combined_all in
+## rna_prot_pathway_nes_correlation.rds (human ortholog sets), written by the
+## validation script. No fallback.
+HUMAN_NES_DBS <- c("kegg_human", "go_human", "reactome")
+nes_all <- rna_prot_nes$combined_all$data
+if (!all(c("pathway", "database", "NES_rna", "NES_prot", "sig_both", "same_sign") %in% names(nes_all))) {
+  stop("NES panel: combined_all$data lacks expected columns")
+}
+if (!all(nes_all$database %in% HUMAN_NES_DBS)) stop("NES panel: unexpected database label in combined_all")
+if (anyDuplicated(nes_all$pathway) > 0) stop("NES panel: duplicated pathway names in combined_all")
+nes_sig      <- nes_all %>% dplyr::filter(sig_both)
+nes_r_all    <- rna_prot_nes$combined_all$pearson_r
+nes_n_all    <- nrow(nes_all)
+nes_n_sig    <- nrow(nes_sig)
+nes_n_same   <- sum(nes_sig$same_sign)
+nes_pct_same <- 100 * nes_n_same / nes_n_sig
+message(sprintf("S4C NES panel: %d pathways tested in both, r = %.3f; %d significant in both, %d (%.0f%%) same sign; significant-only r = %.3f",
+                nes_n_all, nes_r_all, nes_n_sig, nes_n_same, nes_pct_same,
+                rna_prot_nes$combined_all$pearson_r_sig_both))
+
+p_nes <- ggplot() +
+  geom_hline(yintercept = 0, color = "grey80", linewidth = 0.3) +
+  geom_vline(xintercept = 0, color = "grey80", linewidth = 0.3) +
+  geom_point(data = nes_all %>% dplyr::filter(!sig_both),
+             aes(x = NES_rna, y = NES_prot),
+             color = "grey72", size = 0.7, alpha = 0.5) +
+  geom_smooth(data = nes_all, aes(x = NES_rna, y = NES_prot),
+              method = "lm", se = TRUE, color = "grey40", fill = "grey90", linewidth = 0.5) +
+  geom_point(data = nes_sig, aes(x = NES_rna, y = NES_prot, color = database),
+             size = 1.5, alpha = 0.8) +
+  scale_color_manual(
+    values = c("kegg_human" = "#A23B72", "go_human" = "#377EB8", "reactome" = "#E8A838"),
+    labels = c("kegg_human" = "KEGG (human)", "go_human" = "GO (human)", "reactome" = "Reactome"),
+    name = "Significant in both datasets",
+    drop = TRUE
+  ) +
+  ## the statistics text sits above the data, see expand_limits
+  annotate("text", x = min(nes_all$NES_rna, na.rm = TRUE),
+           y = max(nes_all$NES_prot, na.rm = TRUE) + 0.6,
+           label = sprintf("all tested: r = %.2f, n = %s\nsignificant in both: %d of %d\nconcordant (%.0f%%)",
+                           nes_r_all, format(nes_n_all, big.mark = ","),
+                           nes_n_same, nes_n_sig, nes_pct_same),
+           hjust = 0, vjust = 1, size = pt_size(TEXT_PT), color = "black") +
+  expand_limits(y = max(nes_all$NES_prot, na.rm = TRUE) + 0.65) +
+  labs(
+    title = "Pathway-level RNA-protein concordance",
+    subtitle = "GSEA NES: RNA-seq 8yo vs Proteomics old (age-normalized)",
+    x = "RNA-seq NES",
+    y = "Proteomics NES"
+  ) +
+  theme_manuscript_compact(base_size = 9) +
+  theme(legend.position = "bottom") +
+  ## legend title above the keys, one row of keys is cut off at 5.5 in otherwise
+  guides(color = guide_legend(nrow = 1, byrow = TRUE, title.position = "top", title.hjust = 0))
+
+print(p_nes)
+
+## ---- Labelled variant, a by-product ----
+## Names the pathways significant in both datasets with discordant NES (RNA down and
+## protein up, or the reverse). Saved as a separate file that the compile scripts do
+## not read, so S4 keeps the unlabelled panel. The statistics move to the subtitle,
+## terms with identical NES in both datasets (the same gene set under several GO
+## names) share one label, the y range is extended upwards and each quadrant's labels
+## are confined to their own corner.
+nes_disc <- nes_sig %>% dplyr::filter(!same_sign) %>%
+  dplyr::mutate(quadrant = ifelse(NES_rna < 0, "RNA down, protein up", "RNA up, protein down"))
+message(sprintf("discordant among significant in both: %d (%d RNA down/protein up, %d RNA up/protein down)",
+                nrow(nes_disc), sum(nes_disc$NES_rna < 0), sum(nes_disc$NES_rna > 0)))
+print(as.data.frame(nes_disc %>% dplyr::arrange(quadrant, NES_rna) %>%
+                      dplyr::select(quadrant, database, pathway, NES_rna, NES_prot)), row.names = FALSE)
+nes_disc_lab <- nes_disc %>%
+  dplyr::group_by(quadrant, NES_rna, NES_prot) %>%
+  dplyr::summarise(database = dplyr::first(database),
+                   n_terms = dplyr::n(),
+                   label = if (dplyr::n() == 1) pathway[1] else
+                     sprintf("%s (%d terms)", pathway[which.min(nchar(pathway))], dplyr::n()),
+                   .groups = "drop")
+message(sprintf("%d labels after merging terms with identical NES", nrow(nes_disc_lab)))
+y_top <- max(nes_all$NES_prot, na.rm = TRUE)
+x_min <- min(nes_all$NES_rna, na.rm = TRUE)
+p_nes_labelled <- p_nes +
+  labs(subtitle = sprintf("GSEA NES, RNA-seq 8yo vs proteomics old (age-normalized)\nAll tested: r = %.2f, n = %s. Significant in both: %d of %d concordant (%.0f%%)",
+                          nes_r_all, format(nes_n_all, big.mark = ","), nes_n_same, nes_n_sig, nes_pct_same)) +
+  expand_limits(y = y_top + 1.6, x = x_min - 0.4) +
+  ggrepel::geom_text_repel(data = nes_disc_lab %>% dplyr::filter(NES_rna < 0),
+                           aes(x = NES_rna, y = NES_prot, label = label),
+                           size = pt_size(6), color = "grey15",
+                           segment.color = "grey55", segment.size = 0.25,
+                           xlim = c(x_min - 0.4, -0.3), ylim = c(y_top - 0.2, y_top + 1.6),
+                           nudge_y = 0.9, direction = "both",
+                           max.overlaps = Inf, box.padding = 0.3, point.padding = 0.2,
+                           min.segment.length = 0, force = 3, force_pull = 0.2,
+                           max.iter = 50000, max.time = 5, seed = 20261112) +
+  ggrepel::geom_text_repel(data = nes_disc_lab %>% dplyr::filter(NES_rna > 0),
+                           aes(x = NES_rna, y = NES_prot, label = label),
+                           size = pt_size(6), color = "grey15",
+                           segment.color = "grey55", segment.size = 0.25,
+                           xlim = c(0.3, NA), ylim = c(NA, -1.2),
+                           max.overlaps = Inf, box.padding = 0.3, point.padding = 0.2,
+                           min.segment.length = 0, force = 2, max.iter = 50000, max.time = 5,
+                           seed = 20261112)
+## the in-panel statistics text of p_nes would collide with the labels, the subtitle carries it here
+p_nes_labelled$layers <- Filter(function(ly) !inherits(ly$geom, "GeomText") || inherits(ly$geom, "GeomTextRepel"),
+                                p_nes_labelled$layers)
+print(p_nes_labelled)
+save_panel(p_nes_labelled, "fig1_supp_validation_NES_labelled", FIG1_OUTPUT, width = 7.5, height = 8)
+
+## ---- Combined panel, a by-product. The compiler assembles S4 from the three singles. ----
+p_validation_combined <- (p_qpcr | p_qpcr_7yo) / p_nes +
+  plot_layout(heights = c(1, 1)) +
+  plot_annotation(tag_levels = "A") &
+  theme(plot.tag = element_text(size = 11, face = "bold"))
+
+print(p_validation_combined)
+
+save_panel(p_qpcr, "fig1_supp_validation_qPCR", FIG1_OUTPUT, width = 5.5, height = 5)
+save_panel(p_nes, "fig1_supp_validation_NES", FIG1_OUTPUT, width = 5.5, height = 5.8)
+save_panel(p_validation_combined, "fig1_supp_validation_combined", FIG1_OUTPUT, width = 10, height = 9)
+```
+
+# 10. Supplementary Figure S2, RNA-seq volcanoes for all comparisons
+
+```{r supp_s2_volcano_all_comparisons, fig.width=15, fig.height=10}
+volcano_all <- prepare_volcano(results_all, "All TgHD vs WT")
+volcano_wt_aging <- prepare_volcano(results_wt_aging, "WT 8y vs 4y")
+volcano_tg_prog <- prepare_volcano(results_tg_progression, "TgHD 8y vs 4y")
+volcano_interaction <- prepare_volcano(results_interaction, "Age \u00D7 Genotype")
+
+## Shared axis limits across the six comparisons. The age x genotype interaction is
+## not one of the five comparisons the manuscript describes and is not drawn, but it
+## has always contributed to the shared limits, so it stays in this range.
+all_volcano_data <- dplyr::bind_rows(
+  volcano_4yo, volcano_8yo, volcano_all,
+  volcano_wt_aging, volcano_tg_prog, volcano_interaction
+)
+supp_xlim <- range(all_volcano_data$log2FoldChange, na.rm = TRUE)
+supp_xlim <- c(floor(supp_xlim[1]), ceiling(supp_xlim[2]))
+supp_ylim <- c(0, max(all_volcano_data$neg_log10_p, na.rm = TRUE) * 1.05)
+
+message(sprintf("S2 shared limits: log2FC %s to %s, -log10 p 0 to %.1f",
+                supp_xlim[1], supp_xlim[2], supp_ylim[2]))
+
+## One panel per comparison, all on the shared axis limits
+create_volcano_fixed <- function(data, title, xlim, ylim, label_top = 10) {
+
+  sig_colors <- c(
+    "FDR < 0.05 & |FC| >= 2" = COL_UP,
+    "FDR < 0.05" = "#FDAE61",
+    "Not significant" = COL_NONSIG
+  )
+
+  ## Label candidates carry one Ensembl ID per symbol, see Panel C.
+  label_pool <- drop_duplicate_symbol_copies(data, what = paste(title, "labels"))
+
+  top_genes <- label_pool %>%
+    dplyr::filter(
+      padj < 0.05,
+      !is.na(gene_symbol),
+      gene_symbol != "",
+      gene_symbol != "NA_symbol"
+    ) %>%
+    dplyr::mutate(score = abs(log2FoldChange) * neg_log10_p) %>%
+    dplyr::arrange(desc(score)) %>%
+    dplyr::slice_head(n = label_top)
+
+  ggplot(data, aes(x = log2FoldChange, y = neg_log10_p)) +
+    geom_point(aes(color = Significance), alpha = 0.5, size = 0.8) +
+    # limits + drop = FALSE: every panel carries the same three classes, so
+    # patchwork can collect the six legends into one
+    scale_color_manual(values = sig_colors, limits = names(sig_colors), drop = FALSE) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey40", linewidth = 0.3) +
+    geom_vline(xintercept = c(-1, 1), linetype = "dashed", color = "grey40", linewidth = 0.3) +
+    geom_text_repel(
+      data = top_genes,
+      aes(label = gene_symbol),
+      size = LABEL_VOLCANO_SIZE, seed = 42,
+      max.overlaps = 15, segment.size = 0.2
+    ) +
+    coord_cartesian(xlim = xlim, ylim = ylim) +
+    labs(
+      title = title,
+      x = expression(log[2]~"FC"),
+      y = expression(-log[10]~"p"),
+      color = NULL
+    ) +
+    theme_manuscript_minimal() +
+    # one legend for the whole grid, collected below, so the colour classes are
+    # stated on the figure and not only in the caption
+    theme(legend.position = "bottom", plot.title = element_text(size = TITLE_PT)) +
+    guides(color = guide_legend(nrow = 1, override.aes = list(size = 3, alpha = 1)))
+}
+
+## The Fig. S2 caption says the number of DEGs (FDR < 0.05) is written in each panel
+## title, so the titles carry it, taken from deg_summary (the same count Table S2
+## reports), never typed. Decision of 2026-11-25, after the B1/B3 round.
+deg_title <- function(label, comparison) {
+  n <- deg_summary$Total[deg_summary$Comparison == comparison]
+  if (length(n) != 1) stop("S2 title: no deg_summary row for '", comparison, "'")
+  sprintf("%s (%s DEGs)", label, format(n, big.mark = ","))
+}
+p_v1 <- create_volcano_fixed(volcano_4yo, deg_title("TgHD vs WT (4y)", "4yo TG vs WT"), supp_xlim, supp_ylim, 5)
+p_v2 <- create_volcano_fixed(volcano_8yo, deg_title("TgHD vs WT (8y)", "8yo TG vs WT"), supp_xlim, supp_ylim, 10)
+p_v3 <- create_volcano_fixed(volcano_all, deg_title("All TgHD vs WT", "All TG vs WT"), supp_xlim, supp_ylim, 10)
+p_v4 <- create_volcano_fixed(volcano_wt_aging, deg_title("WT 8y vs 4y", "WT Aging"), supp_xlim, supp_ylim, 10)
+p_v5 <- create_volcano_fixed(volcano_tg_prog, deg_title("TgHD 8y vs 4y", "TG Progression"), supp_xlim, supp_ylim, 10)
+
+## Five panels in a grid, one shared legend at the bottom, the sixth cell is empty
+p_volcano_all <- (p_v1 | p_v2 | p_v3) / (p_v4 | p_v5 | patchwork::plot_spacer()) +
+  plot_layout(guides = "collect") +
+  plot_annotation(
+    title = "Volcano Plots: All Comparisons",
+    theme = theme(plot.title = element_text(size = 14, face = "bold", hjust = 0.5))
+  ) &
+  theme(legend.position = "bottom")
+
+print(p_volcano_all)
+
+## The compiler reads this panel from FIG1_FINAL.
+save_panel(p_volcano_all, "fig1_supp_volcano_all_comparisons", FIG1_FINAL, width = 15, height = 10)
+```
+
+# 11. Supplementary Figure S3, proteomics volcanoes
+
+```{r supp_s3_prot_volcanoes, fig.width=12, fig.height=5}
+## Proteomics volcanoes of the age-normalised limma results. They show the null
+## finding at FDR level and label the top nominal hits and the HD proteins.
+prepare_prot_volcano <- function(prot_df, comparison_name) {
+  prot_df %>%
+    dplyr::filter(!is.na(P.Value)) %>%
+    dplyr::mutate(
+      log2FoldChange = logFC,
+      pvalue = P.Value,
+      padj = adj.P.Val,
+      neg_log10_p = -log10(P.Value),
+      Significance = dplyr::case_when(
+        adj.P.Val < 0.05 & abs(logFC) >= 1 ~ "FDR < 0.05 & |FC| >= 2",
+        adj.P.Val < 0.05 ~ "FDR < 0.05",
+        P.Value < 0.05 ~ "Nominal p < 0.05",
+        TRUE ~ "Not significant"
+      ),
+      Comparison = comparison_name
+    )
+}
+
+prot_volcano_4yo <- prepare_prot_volcano(prot_res_4yo, "TgHD vs WT (4y)")
+prot_volcano_old <- prepare_prot_volcano(prot_res_old, "TgHD vs WT (7-8y)")
+
+prot_volcano_counts <- data.frame(
+  comparison = c("4y", "7-8y"),
+  proteins = c(nrow(prot_volcano_4yo), nrow(prot_volcano_old)),
+  fdr_0.05 = c(sum(prot_volcano_4yo$padj < 0.05, na.rm = TRUE), sum(prot_volcano_old$padj < 0.05, na.rm = TRUE)),
+  nominal_0.05 = c(sum(prot_volcano_4yo$pvalue < 0.05, na.rm = TRUE), sum(prot_volcano_old$pvalue < 0.05, na.rm = TRUE))
+)
+message("S3 proteomics volcano counts")
+print(prot_volcano_counts)
+
+## HD-relevant proteins to label if present
+hd_proteins <- c("HTT", "DARPP32", "PPP1R1B", "DRD1", "DRD2", "GFAP", "BDNF",
+                  "HOMER1", "PDE10A", "SNAP25", "SYN1", "SYP")
+
+create_prot_volcano <- function(data, title, label_top = 8) {
+  ## The nominal class is the shared pink COL_VOLC_NOMINAL, the orange stays reserved
+  ## for the FDR class as on the RNA volcanoes.
+  sig_colors <- c(
+    "FDR < 0.05 & |FC| >= 2" = COL_UP,
+    "FDR < 0.05" = "#FDAE61",
+    "Nominal p < 0.05" = COL_VOLC_NOMINAL,
+    "Not significant" = COL_NONSIG
+  )
+
+  ## Label top nominal hits + any HD proteins present
+  hd_present <- data %>%
+    dplyr::filter(gene_symbol %in% hd_proteins, !is.na(gene_symbol))
+
+  top_nominal <- data %>%
+    dplyr::filter(pvalue < 0.05, !is.na(gene_symbol), gene_symbol != "") %>%
+    dplyr::filter(!gene_symbol %in% hd_present$gene_symbol) %>%
+    dplyr::mutate(score = abs(log2FoldChange) * neg_log10_p) %>%
+    dplyr::arrange(desc(score)) %>%
+    dplyr::slice_head(n = label_top)
+
+  top_genes <- dplyr::bind_rows(hd_present, top_nominal) %>%
+    dplyr::distinct(gene_symbol, .keep_all = TRUE)
+
+  ggplot(data, aes(x = log2FoldChange, y = neg_log10_p)) +
+    geom_point(aes(color = Significance), alpha = 0.5, size = 1) +
+    scale_color_manual(values = sig_colors, drop = TRUE) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey40", linewidth = 0.3) +
+    geom_text_repel(
+      data = top_genes,
+      aes(label = gene_symbol),
+      size = LABEL_VOLCANO_SIZE, seed = 42,
+      max.overlaps = 20, segment.size = 0.2,
+      box.padding = 0.3
+    ) +
+    labs(
+      title = title,
+      x = expression(log[2]~"Fold Change"),
+      y = expression(-log[10]~"(p-value)"),
+      color = NULL
+    ) +
+    theme_manuscript(base_size = 10) +
+    theme(
+      legend.position = "bottom",
+      plot.title = element_text(size = TITLE_PT, hjust = 0.5)
+    ) +
+    guides(color = guide_legend(nrow = 2, override.aes = list(size = 2.5, alpha = 1)))
+}
+
+## The Fig. S3 caption says the number of proteins with a nominal p below 0.05 is
+## written in each panel title, so the titles carry it from prot_volcano_counts
+## (the same count Table S4 reports), never typed. Decision of 2026-11-25.
+prot_title <- function(label, comparison) {
+  n <- prot_volcano_counts$nominal_0.05[prot_volcano_counts$comparison == comparison]
+  if (length(n) != 1) stop("S3 title: no prot_volcano_counts row for '", comparison, "'")
+  sprintf("%s (%s with p < 0.05)", label, format(n, big.mark = ","))
+}
+prot_v_4yo <- create_prot_volcano(prot_volcano_4yo, prot_title("Proteomics: TgHD vs WT (4y)", "4y"), label_top = 8)
+prot_v_old <- create_prot_volcano(prot_volcano_old, prot_title("Proteomics: TgHD vs WT (7-8y)", "7-8y"), label_top = 10)
+
+## Combine
+p_prot_volcano <- prot_v_4yo + prot_v_old +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+
+print(p_prot_volcano)
+
+## The compiler reads this panel from FIG1_FINAL.
+save_panel(p_prot_volcano, "fig1_supp_prot_volcano_agenorm", FIG1_FINAL, width = 12, height = 5.5)
+```
+
+# 12. Supplementary Figure S6, pathview maps of the KEGG Huntington disease pathway
+
+KEGG pathway diagrams of hsa05016 (Huntington disease) coloured by log2 fold change, one
+map for RNA-seq at 4 years, one for RNA-seq at 8 years and one for the age-normalised
+proteomics at 7 to 8 years. The compiler reads the three single PNGs, the composite is a
+by-product.
+
+```{r supp_s6_pathview_hd, fig.width=10, fig.height=8}
+## pathview maps the gene symbols to human Entrez IDs and writes its PNG into the
+## working directory, so the function changes into output_dir for the call and
+## on.exit() changes back. The KEGG map files (hsa05016.xml and hsa05016.png) are
+## downloaded into output_dir the first time and read from there afterwards, so the
+## panel depends on the KEGG release of the cached files.
+generate_pathway_pathview <- function(deg_data, pathway_id, comparison_name, output_dir, fc_col) {
+  stopifnot(fc_col %in% colnames(deg_data), "gene_symbol" %in% colnames(deg_data))
+  fc_vector <- deg_data[[fc_col]]
+  names(fc_vector) <- deg_data$gene_symbol
+  fc_vector <- fc_vector[!is.na(fc_vector)]
+  message(sprintf("pathview %s: %d genes with a fold change", comparison_name, length(fc_vector)))
+
+  old_wd <- getwd()
+  setwd(output_dir)
+  on.exit(setwd(old_wd), add = TRUE)
+  pv_result <- pathview(
+    gene.data  = fc_vector,
+    pathway.id = pathway_id,
+    species    = "hsa",
+    gene.idtype = "SYMBOL",
+    limit      = list(gene = c(-2, 2)),
+    low        = "blue",
+    mid        = "white",
+    high       = "red",
+    kegg.native = TRUE,
+    out.suffix  = comparison_name,
+    plot.col.key = TRUE,
+    kegg.dir   = output_dir
+  )
+  out_png <- file.path(output_dir, paste0(pathway_id, ".", comparison_name, ".png"))
+  if (!file.exists(out_png)) stop("pathview did not write ", out_png)
+  invisible(out_png)
+}
+
+pathway_id   <- "hsa05016"
+pathview_dir <- file.path(FIG1_OUTPUT, "pathview_hd")
+dir.create(pathview_dir, showWarnings = FALSE, recursive = TRUE)
+
+## pathview collapses duplicated gene names (mol.sum, default sum), so a symbol that
+## belongs to two Ensembl genes would be coloured by the sum of two fold changes. The
+## RNA tables therefore go in with one Ensembl ID per symbol. This applies to this
+## chunk only, the DEG counts and the volcano point clouds above count every Ensembl
+## gene.
+pv_results_4yo <- drop_duplicate_symbol_copies(results_4yo, what = "results_4yo for pathview")
+pv_results_8yo <- drop_duplicate_symbol_copies(results_8yo, what = "results_8yo for pathview")
+
+## The proteomics table has protein groups and no Ensembl IDs, so the helper does not
+## apply to it. Duplicated symbols among the proteins are counted and reported.
+prot_symbols <- prot_res_old$gene_symbol[!is.na(prot_res_old$gene_symbol) & prot_res_old$gene_symbol != ""]
+prot_dup_symbols <- unique(prot_symbols[duplicated(prot_symbols)])
+message(sprintf("pathview proteomics input: %d duplicated gene symbols among %d protein groups%s",
+                length(prot_dup_symbols), nrow(prot_res_old),
+                if (length(prot_dup_symbols) > 0) paste0(": ", paste(prot_dup_symbols, collapse = ", ")) else ""))
+
+generate_pathway_pathview(pv_results_4yo, pathway_id, "RNA_4yo", pathview_dir, fc_col = "log2FoldChange")
+generate_pathway_pathview(pv_results_8yo, pathway_id, "RNA_8yo", pathview_dir, fc_col = "log2FoldChange")
+generate_pathway_pathview(prot_res_old, pathway_id, "Prot_Old", pathview_dir, fc_col = "logFC")
+
+## ---- The three maps, their panel labels and the names the compiler reads ----
+pathview_files <- c(
+  "RNA-seq 4yo (TgHD vs WT)"      = file.path(pathview_dir, paste0(pathway_id, ".RNA_4yo.png")),
+  "RNA-seq 8yo (TgHD vs WT)"      = file.path(pathview_dir, paste0(pathway_id, ".RNA_8yo.png")),
+  "Proteomics 7-8yo (TgHD vs WT)" = file.path(pathview_dir, paste0(pathway_id, ".Prot_Old.png"))
+)
+final_png_names <- c("fig1_supp_S6_RNA_seq_4yo_TgHD_vs_WT.png",
+                     "fig1_supp_S6_RNA_seq_8yo_TgHD_vs_WT.png",
+                     "fig1_supp_S6_Proteomics_7_8yo_TgHD_vs_WT.png")
+missing_maps <- pathview_files[!file.exists(pathview_files)]
+if (length(missing_maps) > 0) {
+  stop("pathview maps missing for S6: ", paste(missing_maps, collapse = ", "))
+}
+
+## ---- Composite, one map per page with a panel letter (a by-product) ----
+## newpage_before_first reproduces the two original device loops, which differ only
+## in whether grid.newpage() is called before the first panel.
+draw_pathview_composite <- function(files, newpage_before_first) {
+  for (i in seq_along(files)) {
+    img <- readPNG(files[[i]])
+    if (i > 1 || newpage_before_first) grid.newpage()
+    grid.text(
+      paste0(LETTERS[i], "   ", names(files)[i]),
+      x = 0.05, y = 0.97,
+      just = c("left", "top"),
+      gp = gpar(fontsize = 14, fontface = "bold")
+    )
+    grid.raster(img, x = 0.5, y = 0.48, width = 0.95, height = 0.9)
+  }
+}
+
+composite_pdf <- file.path(FIG1_OUTPUT, "fig1_supp_S6_pathview_HD.pdf")
+composite_png <- file.path(FIG1_OUTPUT, "fig1_supp_S6_pathview_HD.png")
+
+pdf(composite_pdf, width = 14, height = 5 * length(pathview_files))
+draw_pathview_composite(pathview_files, newpage_before_first = TRUE)
+dev.off()
+
+png(composite_png, width = 14, height = 5 * length(pathview_files), units = "in", res = 300)
+draw_pathview_composite(pathview_files, newpage_before_first = FALSE)
+dev.off()
+
+## ---- Single PNGs under the names compile_supplementary_figures.py reads ----
+for (i in seq_along(pathview_files)) {
+  target <- file.path(FIG1_OUTPUT, final_png_names[i])
+  if (!file.copy(pathview_files[[i]], target, overwrite = TRUE)) stop("Could not copy ", pathview_files[[i]], " to ", target)
+}
+message("Wrote S6 maps: ", paste(final_png_names, collapse = ", "), " and the composite ",
+        basename(composite_pdf), " to ", FIG1_OUTPUT,
+        ". Colour scale blue (log2FC <= -2) to red (log2FC >= 2).")
+```

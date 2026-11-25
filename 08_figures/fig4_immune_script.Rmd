@@ -1,0 +1,610 @@
+---
+title: "fig4_immune_script"
+output: html_document
+---
+
+Manuscript Figure 6 (neuroinflammation) and Supplementary Figures S14, S15 and S20.
+The script letters (A, C, S) are the working names of the panels, the manuscript
+panels are given with each chunk.
+
+Main panels, written to the working folder and to FIG_MANU_MAIN.
+
+- Fig 6, immune pathway GSEA, `fig4_A1_filtered_clustered` (chunk panel_A_clustered)
+- Fig 6, complement by function, `fig4_C2_complement_grouped_fig4_neuroinflammation`
+  (chunk gene_panels)
+- Fig 6, ChEA3 transcription factor table, `fig4_TF_UP_table_top15`, also S20
+  (chunk panel_TF_chea3)
+- Fig 6, astrocyte reactivity, `fig4_S5_astrocytes_fig4_neuroinflammation` (chunk gene_panels)
+- Fig 6, microglial state, `fig4_C4_microglia_state_fig4_neuroinflammation` (chunk gene_panels)
+
+Supplementary panels, written to the working folder, where the compile script reads them.
+
+- S14, `fig4_A1_immune_pathways_all_fig4_neuroinflammation_clustered`, the full
+  immune reference behind the curated main panel (chunk panel_A_clustered)
+- S15, `fig4_S3_tlr_nfkb_fig4_neuroinflammation` (chunk gene_panels)
+
+Each gene panel also writes its gene table as a CSV into the data folder. Superseded
+and unused panels are parked in exploratory/fig4_immune_script_exploratory.Rmd, the
+poster chunks in poster/poster_chunks_fig4_immune_script.Rmd.
+
+# 1. Setup
+
+```{r setup, warning = TRUE, message = TRUE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE,
+                      fig.width = 10, fig.height = 8)
+script_name <- "fig4_neuroinflammation"
+
+## Shared configuration. Finds the project root and defines every folder.
+.config <- c("config.R", "../config.R", "../../config.R", "scripts_public/config.R")
+.config <- .config[file.exists(.config)][1]
+if (is.na(.config)) stop("config.R not found. Run from the project root or from scripts_public/.")
+source(.config)
+
+# Packages. Bioconductor first, then the tidyverse. ComplexHeatmap attaches grid
+# (gpar, unit, grid.text). circlize gives colorRamp2, gridExtra draws the TF table.
+library(ComplexHeatmap)
+library(circlize)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(ggplot2)
+library(scales)
+library(gridExtra)
+
+# Helpers, in the order their headers require.
+.helpers <- file.path(BASE_DIR, "scripts_public", "08_figures", "helpers")
+source(file.path(.helpers, "_common_theme.R"))
+source(file.path(.helpers, "dot_heatmap_aesthetics.R"))
+source(file.path(.helpers, "gsea_dot_heatmap_utils.R"))
+source(file.path(.helpers, "heatmap_save_utils.R"))
+source(file.path(.helpers, "gene_symbol_dedup.R"))
+source(file.path(.helpers, "pathway_redundancy_utils.R"))
+
+# Output folders of this figure.
+FIG4_OUTPUT <- file.path(FIG_DIR, "fig4_neuroinflammation", "output")
+FIG4_DATA   <- file.path(FIG_DIR, "fig4_neuroinflammation", "data")
+dir.create(FIG4_OUTPUT, showWarnings = FALSE, recursive = TRUE)
+dir.create(FIG4_DATA, showWarnings = FALSE, recursive = TRUE)
+
+# Protein-significance boost, the same value in every GSEA dot heatmap of the
+# manuscript. Added to a pathway's count of significant columns during the top-N
+# selection inside create_gsea_dot_heatmap(). A pathway that is FDR < 0.05 in a
+# proteome column then ranks above the RNA-only pathways and keeps a row instead of
+# being crowded out by the several hundred RNA 8-year hits. RNA-only pathways reach
+# n_sig = 2 at most, a boosted protein pathway gets n_sig + 4 >= 5. 0 restores the
+# plain ranking.
+protein_boost_gsea <- 4
+
+# Dataset and comparison to display column. The same four comparisons feed every
+# GSEA dot heatmap. Dataset_Comparison is lower-cased before the lookup because the
+# extended-GSEA rows carry a capitalised Dataset string (see the next chunk) while
+# the standard rows are lower case.
+pub_mapping <- c(
+  "rnaseq_4yo"       = "RNA_4yo",
+  "prot_agenorm_4yo" = "Prot_4yo",
+  "rnaseq_8yo"       = "RNA_8yo",
+  "prot_agenorm_old" = "Prot_8yo"
+)
+to_plot_columns <- function(df) {
+  df %>%
+    dplyr::mutate(Dataset_Comparison_lower = tolower(Dataset_Comparison)) %>%
+    dplyr::filter(Dataset_Comparison_lower %in% names(pub_mapping)) %>%
+    dplyr::mutate(
+      Plot_Column = pub_mapping[Dataset_Comparison_lower],
+      Plot_Column = factor(Plot_Column, levels = c("RNA_4yo", "Prot_4yo", "RNA_8yo", "Prot_8yo")),
+      Significant = p.adjust < 0.05
+    )
+}
+```
+
+# 2. GSEA table (gsea_annotated)
+
+One long table with one row per pathway and comparison, built from the standard GSEA
+master (KEGG, GO, Reactome, pig and human) and the extended flat table (Hallmark,
+WikiPathways, MitoCarta), the same sources and extraction as fig3_mitochondrial_script.
+The pathway metadata is joined on Pathway_ID and Organism, because the metadata holds a
+pig and a human row for every GO term and a join on the ID alone would duplicate those
+rows. The join must not change the row count.
+
+```{r build_gsea_annotated}
+# ---- 2.1 Inputs ----
+gsea_master_standard <- read_required(file.path(GSEA_DIR, "GSEA_master_results.rds"),
+                                      producer = "04_gsea/gsea_main.Rmd")
+# EXTENDED_GSEA_FLAT is the shipped copy of the manuscript run (README section 4.6).
+gsea_extended_flat <- read_required(EXTENDED_GSEA_FLAT)
+pathway_metadata <- read_required(PATHWAY_META_RDS,
+                                  producer = "05_pathway_metadata/pathway_metadata.Rmd")
+if (nrow(gsea_extended_flat) == 0) stop("The extended GSEA flat table has no rows: ", EXTENDED_GSEA_FLAT)
+
+# ---- 2.2 One gseaResult to a data frame ----
+extract_gsea_df <- function(gsea_result, dataset, comparison, database, organism) {
+  if (is.null(gsea_result)) return(NULL)
+  as.data.frame(gsea_result) %>%
+    mutate(
+      Dataset = dataset,
+      Comparison = comparison,
+      Database = database,
+      Organism = organism
+    ) %>%
+    select(
+      Pathway_ID = ID,
+      Pathway_Name = Description,
+      Dataset, Comparison, Database, Organism,
+      NES, pvalue, p.adjust, setSize,
+      everything()
+    )
+}
+
+# ---- 2.3 Standard GSEA to long format ----
+# The five slots of the master in this fixed order. The top-N selection of the dot
+# heatmaps breaks ties by row order, so the order is part of the result.
+gsea_slots <- list(
+  list(slot = "kegg_pig",   database = "KEGG",     organism = "pig",   go = FALSE),
+  list(slot = "kegg_human", database = "KEGG",     organism = "human", go = FALSE),
+  list(slot = "go_pig",     database = "GO",       organism = "pig",   go = TRUE),
+  list(slot = "go_human",   database = "GO",       organism = "human", go = TRUE),
+  list(slot = "reactome",   database = "Reactome", organism = "human", go = FALSE)
+)
+
+all_gsea_results <- list()
+n_empty_leaves <- 0L
+for (s in gsea_slots) {
+  slot_data <- gsea_master_standard[[s$slot]]
+  if (is.null(slot_data)) {
+    stop("GSEA master has no '", s$slot, "' slot. It is written by 04_gsea/gsea_main.Rmd.")
+  }
+  for (dataset in names(slot_data)) {
+    for (comparison in names(slot_data[[dataset]])) {
+      leaf <- slot_data[[dataset]][[comparison]]
+      # GO leaves hold a GO_BP and a GO_CC result, the others are one result
+      parts <- if (s$go) list(GO_BP = leaf$GO_BP, GO_CC = leaf$GO_CC) else setNames(list(leaf), s$database)
+      for (db in names(parts)) {
+        if (is.null(parts[[db]])) {
+          warning(sprintf("GSEA master: %s / %s / %s / %s is NULL, nothing extracted",
+                          s$slot, dataset, comparison, db))
+          next
+        }
+        df <- extract_gsea_df(parts[[db]], dataset, comparison, db, s$organism)
+        if (nrow(df) == 0) { n_empty_leaves <- n_empty_leaves + 1L; next }
+        all_gsea_results[[length(all_gsea_results) + 1]] <- df
+      }
+    }
+  }
+}
+message(sprintf("Standard GSEA: %d result tables extracted, %d empty", length(all_gsea_results), n_empty_leaves))
+
+# ---- 2.4 Extended GSEA (Hallmark, WikiPathways, MitoCarta) ----
+# The flat table carries Omics = "RNA" / "Prot" and Normalization = "agenorm" /
+# "normall" (04_gsea/rebuild_extended_gsea_master_v21.R). The two "Protein" tests
+# below were written for an older vocabulary and never match, so every proteomics
+# row takes the last branch and gets Dataset = "Prot_agenorm" or "Prot_normall".
+# The panels are not affected, they match Dataset_Comparison after tolower()
+# (to_plot_columns in the setup chunk). Kept as it is, the values are printed.
+gsea_extended_standardized <- gsea_extended_flat %>%
+  mutate(
+    Pathway_ID = ID,
+    Pathway_Name = Description,
+    Dataset = case_when(
+      Omics == "RNA" ~ "rnaseq",
+      Omics == "Protein" & Normalization == "normall" ~ "prot_normall",
+      Omics == "Protein" & Normalization == "age_norm" ~ "prot_agenorm",
+      TRUE ~ paste0(Omics, "_", Normalization)
+    ),
+    Organism = "human"
+  ) %>%
+  select(
+    Pathway_ID, Pathway_Name,
+    Dataset, Comparison, Database, Organism,
+    NES, pvalue, p.adjust, setSize,
+    everything()
+  ) %>%
+  select(-any_of(c("ID", "Description", "Omics", "Normalization")))
+
+message(sprintf("Extended GSEA: %d rows, Dataset values %s", nrow(gsea_extended_standardized),
+                paste(unique(gsea_extended_standardized$Dataset), collapse = ", ")))
+all_gsea_results[[length(all_gsea_results) + 1]] <- gsea_extended_standardized
+
+# ---- 2.5 Combine and join the pathway metadata ----
+gsea_long <- bind_rows(all_gsea_results)
+
+gsea_annotated <- gsea_long %>%
+  dplyr::left_join(
+    pathway_metadata %>% dplyr::select(Pathway_ID, Organism, Master_Theme, HD_Relevant),
+    by = c("Pathway_ID", "Organism")
+  )
+if (nrow(gsea_annotated) != nrow(gsea_long)) {
+  stop("The pathway metadata join changed the row count (", nrow(gsea_long), " to ",
+       nrow(gsea_annotated), "). The metadata has more than one row per Pathway_ID and Organism.")
+}
+
+n_unmatched <- sum(is.na(gsea_annotated$Master_Theme))
+if (n_unmatched > 0) {
+  message(n_unmatched, " rows without a Master_Theme, assigned to 'Other'")
+}
+gsea_annotated <- gsea_annotated %>%
+  mutate(
+    Master_Theme = ifelse(is.na(Master_Theme), "Other", Master_Theme),
+    HD_Relevant = ifelse(is.na(HD_Relevant), FALSE, HD_Relevant),
+    Significant = p.adjust < 0.05,
+    Direction = ifelse(NES > 0, "Up", "Down"),
+    Dataset_Comparison = paste(Dataset, Comparison, sep = "_"),
+    Is_Core_Comparison = Comparison %in% c("4yo", "8yo", "old")
+  )
+
+message(sprintf("gsea_annotated: %d rows, %d pathways, %d themes, %d significant (FDR < 0.05)",
+                nrow(gsea_annotated), n_distinct(gsea_annotated$Pathway_ID),
+                n_distinct(gsea_annotated$Master_Theme), sum(gsea_annotated$Significant)))
+print(as.data.frame(
+  gsea_annotated %>%
+    dplyr::filter(Master_Theme == "Immune_Inflammation") %>%
+    dplyr::count(Database, Organism)
+))
+```
+
+# 3. Marker gene sets, DE results and proteomics
+
+```{r load_markers_and_DE}
+# Curated marker gene sets (the immune sets come from add_immune_marker_sets.R)
+marker_genesets <- read_required(MARKER_SETS_RDS, producer = "03_markers/markers_to_GSEA_lists.Rmd")
+message(sprintf("Marker gene sets: %d", length(marker_genesets)))
+
+# One marker set by name. A set that is not in the database stops with its name instead
+# of handing an empty vector to a panel.
+marker_set <- function(name) {
+  x <- marker_genesets[[name]]
+  if (is.null(x) || length(x) == 0) {
+    stop("Marker set '", name, "' is not in ", MARKER_SETS_RDS,
+         ". It is written by 03_markers/markers_to_GSEA_lists.Rmd.")
+  }
+  x
+}
+
+# One Ensembl ID per gene symbol for the per-gene panels (gene_symbol_dedup.R). CD68
+# in the microglial state panel draws the native chromosome 12 gene, not the
+# chromosome 8 BioMart copy.
+results_4yo <- drop_duplicate_symbol_copies(
+  read_required(file.path(SAVED_OBJECTS, "results_4yo_annotated.rds"), producer = "01_rnaseq_DE/rnaseq_DE.Rmd"),
+  what = "results_4yo")
+results_8yo <- drop_duplicate_symbol_copies(
+  read_required(file.path(SAVED_OBJECTS, "results_8yo_annotated.rds"), producer = "01_rnaseq_DE/rnaseq_DE.Rmd"),
+  what = "results_8yo")
+
+# Age-normalized proteomics. prot_4yo is the 4-year cohort. prot_8yo holds the pooled
+# 7 and 8 year cohort ("old" in the proteomics script), displayed as 7-8y.
+prot_4yo <- read_required(file.path(SAVED_OBJECTS, "prot_4yo_results_age_normalized.rds"),
+                          producer = "02_proteomics_DE/proteomics_DE.Rmd")
+prot_8yo <- read_required(file.path(SAVED_OBJECTS, "prot_old_results_age_normalized.rds"),
+                          producer = "02_proteomics_DE/proteomics_DE.Rmd")
+stopifnot(all(c("gene_symbol", "logFC") %in% names(prot_4yo)),
+          all(c("gene_symbol", "logFC") %in% names(prot_8yo)))
+
+message(sprintf("RNA-seq 4y %d genes, 8y %d genes. Proteomics 4y %d rows, 7-8y %d rows",
+                nrow(results_4yo), nrow(results_8yo), nrow(prot_4yo), nrow(prot_8yo)))
+```
+
+# 4. Immune pathway data (input of Fig 6A and S14)
+
+```{r panel_A_immune_data}
+# Human-ortholog rows of the Immune_Inflammation theme, four display columns
+immune_data <- gsea_annotated %>%
+  dplyr::filter(
+    Master_Theme == "Immune_Inflammation",
+    Organism == "human"
+  ) %>%
+  to_plot_columns()
+if (nrow(immune_data) == 0) stop("No Immune_Inflammation rows for the four display columns")
+
+message(sprintf("Immune_Inflammation: %d rows from %s, %d significant at 8y RNA",
+                nrow(immune_data), paste(unique(immune_data$Database), collapse = ", "),
+                sum(immune_data$Significant & immune_data$Plot_Column == "RNA_8yo")))
+
+# ---- Pathways the Results text names by hand ----
+# Results 3.4.1 names these three pathways, so the main panel has to draw them whatever
+# the selection and the top-N cut decide. The names are the exact Pathway_Name strings
+# of this data set. force_include keeps a pathway through the selection filters and the
+# top-N cut, protect_names keeps it through GO ancestor pruning and the identical-gene-
+# set de-duplication. Both are needed. The KEGG twin of the first entry ("NF-kappa B
+# signaling pathway") and the Reactome twin of the third ("TRIF (TICAM1)-mediated TLR4
+# signaling") are not added, they would draw near-identical rows.
+immune_whitelist <- c(
+  "canonical NF-kappaB signal transduction",   # GO:BP
+  "MHC class II antigen presentation",         # Reactome
+  "MyD88-independent TLR4 cascade"             # Reactome
+)
+
+# ---- Off-topic filter, infectious disease only ----
+# Pathways named after an infectious disease are dropped from the main panel and the
+# caption states the filter. Non-infectious disease pathways (graft-versus-host disease,
+# asthma, prion disease) are deliberately kept. "myocard" catches viral myocarditis, an
+# infectious pathway. It does not match cardiomyopathy, and cardiovascular pathways do not
+# reach this panel anyway because immune_data is restricted to Immune_Inflammation.
+offtopic_rx <- paste(
+  "dengue|malaria|influenza|measles|leishman|toxoplasm|epstein|herpes|hepatitis",
+  "coronavirus|covid|sars|myocard|amoeb|pertussis|tuberculosis",
+  "staphyl|salmonella|yersinia|legionell|chagas|trypanosom|parasit", sep = "|")
+immune_filtered <- immune_data %>%
+  dplyr::filter(!grepl(offtopic_rx, Pathway_Name, ignore.case = TRUE))
+message(sprintf("Infectious-disease filter: %d rows dropped, %d kept",
+                nrow(immune_data) - nrow(immune_filtered), nrow(immune_filtered)))
+```
+
+# 5. Fig 6A and S14, clustered immune pathway panels
+
+Redundancy reduction (GO ancestor pruning and identical-gene-set de-duplication) on the
+immune data. S14 is the full all-database reference behind the curated main panel.
+
+```{r panel_A_clustered}
+gene_sets <- pr_gene_sets_cached(BASE_DIR)
+
+# ---- S14, every database, no selection filter ----
+# wrap_width = 120 keeps every pathway name on one line. A single two-line label would
+# force every row to two-line spacing, and the panel has up to 60 rows. The label column
+# width is derived by dothm_dims() from the longest name, the height is left free.
+res_4A1 <- pr_dot_heatmap_clustered(
+  immune_data, gene_sets,
+  title = "Immune & Inflammation", subtitle = NULL,
+  max_pathways = 60, show_db_strip = TRUE, show_db_legend = TRUE,
+  protein_boost = protein_boost_gsea,
+  wrap_width = 120,
+  force_include = immune_whitelist,
+  protect_names = immune_whitelist)
+pr_save_clustered(res_4A1, paste0("fig4_A1_immune_pathways_all_", script_name),
+                  dirs = FIG4_OUTPUT,
+                  dims_args = list(row_pad = 0.03, col_w = 0.62))
+
+# ---- Fig 6A, the curated selection ----
+# Pathways with protein support or informative dynamics (protein_sig, concordance,
+# direction_flip) among the infectious-disease-filtered rows, plus the whitelist.
+res_4Af <- pr_dot_heatmap_clustered(
+  immune_filtered, gene_sets,
+  title = "Immune & Inflammation", subtitle = NULL,
+  max_pathways = 30, show_db_strip = TRUE, show_db_legend = TRUE,
+  protein_boost = protein_boost_gsea,
+  selection_filters = c("protein_sig", "concordance", "direction_flip"),
+  force_include = immune_whitelist,   # survives selection
+  protect_names = immune_whitelist)   # survives redundancy reduction
+pr_save_clustered(res_4Af, "fig4_A1_filtered", dirs = c(FIG4_OUTPUT, FIG_MANU_MAIN))
+```
+
+# 6. Fig 6 and S20, ChEA3 transcription factor table
+
+```{r panel_TF_chea3}
+# ChEA3 (Keenan et al. 2019, Nucleic Acids Res 47, W212) transcription factor
+# enrichment, run on the web tool with the upregulated DEGs of the 8-year TgHD vs WT
+# RNA-seq contrast as input. The file is the "Integrated meanRank" result export. A web
+# export that no script produces, it ships in data/external/ under its original name.
+# The table shows the top 15 TFs by rank, with no immune filter.
+chea3_up_path <- file.path(EXTERNAL_DIR, "ChEA3_UP_DEGs_tgvswt8y_Integrated_meanRank.tsv")
+chea3_up <- read_required(
+  chea3_up_path,
+  producer = "no script. It is the ChEA3 web export, see README",
+  reader = read.delim, stringsAsFactors = FALSE, check.names = TRUE
+)
+stopifnot(all(c("TF", "Rank", "Score") %in% names(chea3_up)))
+
+tf_tab <- chea3_up %>%
+  dplyr::transmute(Gene = TF, Rank = as.integer(Rank), Score = round(as.numeric(Score), 1)) %>%
+  dplyr::arrange(Rank) %>% dplyr::slice_head(n = 15)
+if (nrow(tf_tab) == 0) stop("The ChEA3 table has no rows: ", chea3_up_path)
+
+write.csv(tf_tab, file.path(FIG4_OUTPUT, "fig4_TF_UP_table_top15.csv"), row.names = FALSE)
+
+# Table image, drawn with grid. The height follows the row count, the width is fixed.
+th <- gridExtra::ttheme_minimal(
+  base_size = 7,
+  core    = list(fg_params = list(hjust = 0, x = 0.05)),
+  colhead = list(fg_params = list(fontface = "bold")))
+tg <- gridExtra::tableGrob(tf_tab, rows = NULL, theme = th)
+h <- 0.20 * (nrow(tf_tab) + 1) + 0.5
+for (dir_i in c(FIG4_OUTPUT, FIG_MANU_MAIN)) {
+  dir.create(dir_i, showWarnings = FALSE, recursive = TRUE)
+  for (dev_ in c("pdf", "png")) {
+    f <- file.path(dir_i, paste0("fig4_TF_UP_table_top15.", dev_))
+    if (dev_ == "pdf") pdf(f, width = 2.0, height = h) else
+      png(f, width = 2.4, height = h, units = "in", res = 300)
+    grid::grid.newpage(); grid::grid.draw(tg); invisible(dev.off())
+  }
+}
+message(sprintf("ChEA3 TF table: %d TFs, written to %s and %s", nrow(tf_tab), FIG4_OUTPUT, FIG_MANU_MAIN))
+```
+
+# 7. Gene panels (Fig 6 complement, microglial state, astrocytes, and S15)
+
+Gene-level heatmaps from the curated marker sets and two hand-written groupings. Every
+panel shows its complete gene set, genes absent from the pig annotation appear as grey
+rows, so the reader sees what was not detected.
+
+```{r gene_panels}
+# One renderer for every gene panel. gene_groups is a named list of symbol vectors, the
+# first group wins for a gene listed twice. The RNA stars come from the DESeq2 FDR, the
+# proteomics columns carry no stars. out_dir may name several folders, hm_save() writes
+# PDF and PNG into each.
+build_gene_heatmap <- function(gene_groups, title, out_base,
+                               preserve_order = FALSE,
+                               out_dir = FIG4_OUTPUT, out_data = FIG4_DATA) {
+
+  all_genes <- character(0); g2g <- character(0)
+  for (grp in names(gene_groups)) {
+    new_g <- setdiff(unique(gene_groups[[grp]]), names(g2g))
+    g2g[new_g] <- grp; all_genes <- c(all_genes, new_g)
+  }
+  all_genes <- unique(all_genes)
+
+  rna_layer <- function(res, sfx) {
+    res %>% dplyr::filter(gene_symbol %in% all_genes) %>%
+      dplyr::select(gene_symbol, log2FoldChange, padj) %>%
+      dplyr::distinct(gene_symbol, .keep_all = TRUE) %>%
+      dplyr::rename(!!paste0("log2FC_RNA_", sfx) := log2FoldChange,
+                    !!paste0("padj_RNA_", sfx)   := padj)
+  }
+  # A gene with two protein groups keeps its first row (the limma table is sorted by
+  # P value). RNA goes through gene_symbol_dedup.R, proteins do not.
+  prot_layer <- function(res, sfx) {
+    if (!all(c("gene_symbol", "logFC") %in% names(res))) {
+      stop("Proteomics table for ", sfx, " lacks gene_symbol or logFC, the protein layer of '",
+           title, "' cannot be built")
+    }
+    res %>% dplyr::rename(!!paste0("log2FC_Prot_", sfx) := logFC) %>%
+      dplyr::filter(gene_symbol %in% all_genes) %>%
+      dplyr::select(gene_symbol, !!paste0("log2FC_Prot_", sfx)) %>%
+      dplyr::distinct(gene_symbol, .keep_all = TRUE)
+  }
+
+  gd <- data.frame(gene_symbol = all_genes, stringsAsFactors = FALSE) %>%
+    dplyr::left_join(rna_layer(results_4yo, "4yo"), by = "gene_symbol") %>%
+    dplyr::left_join(rna_layer(results_8yo, "8yo"), by = "gene_symbol") %>%
+    dplyr::left_join(prot_layer(prot_4yo, "4yo"), by = "gene_symbol") %>%
+    dplyr::left_join(prot_layer(prot_8yo, "8yo"), by = "gene_symbol")
+
+  gd <- gd %>%
+    dplyr::mutate(Group = factor(g2g[gene_symbol], levels = names(gene_groups)))
+  if (preserve_order) {
+    # the caller's within-group gene order
+    gd <- gd %>%
+      dplyr::mutate(.ord = match(gene_symbol, all_genes)) %>%
+      dplyr::arrange(Group, .ord) %>%
+      dplyr::select(-.ord)
+  } else {
+    gd <- gd %>% dplyr::arrange(Group, dplyr::desc(abs(log2FC_RNA_8yo)))
+  }
+
+  lfc_cols <- c("log2FC_RNA_4yo", "log2FC_Prot_4yo", "log2FC_RNA_8yo", "log2FC_Prot_8yo")
+  stopifnot(all(lfc_cols %in% names(gd)))
+
+  n_g <- nrow(gd)
+  message(sprintf("  [%s] %d genes, %d with 8y RNA", title, n_g, sum(!is.na(gd$log2FC_RNA_8yo))))
+  if (n_g == 0) stop("No genes for the panel '", title, "'")
+
+  mat <- as.matrix(gd[, lfc_cols, drop = FALSE]); rownames(mat) <- gd$gene_symbol
+  lab <- c(log2FC_RNA_4yo = "RNA", log2FC_Prot_4yo = "Prot",
+           log2FC_RNA_8yo = "RNA", log2FC_Prot_8yo = "Prot")
+  # column split by age, from the layer names, before they are shortened to RNA / Prot
+  col_split <- factor(ifelse(grepl("_4yo$", lfc_cols), "4y", "8y/7-8y"),
+                      levels = c("4y", "8y/7-8y"))
+  colnames(mat) <- lab[lfc_cols]
+
+  sig <- matrix("", nrow(mat), ncol(mat)); rownames(sig) <- rownames(mat)
+  star <- function(p) ifelse(is.na(p), "",
+            ifelse(p < 0.001, "***", ifelse(p < 0.01, "**", ifelse(p < 0.05, "*", ""))))
+  sig[, which(lfc_cols == "log2FC_RNA_4yo")] <- star(gd$padj_RNA_4yo)
+  sig[, which(lfc_cols == "log2FC_RNA_8yo")] <- star(gd$padj_RNA_8yo)
+
+  col_fun   <- colorRamp2(c(-2, 0, 2), c("#4575B4", "#F5F5F5", "#D4786C"))
+  row_split <- gd$Group
+  # a fixed cell tall enough for 11 pt gene names (HM_CELL_H_CM in _common_theme.R)
+  cell_h <- HM_CELL_H_CM
+
+  ht <- Heatmap(
+    mat, name = "log2FC", col = col_fun, na_col = "grey90",
+    cluster_rows = FALSE, row_split = row_split, row_title_rot = 0,
+    row_title_gp = gpar(fontsize = TEXT_PT, fontface = "bold"), row_gap = unit(1.5, "mm"),
+    show_row_names = TRUE, row_names_gp = gpar(fontsize = TEXT_PT), row_names_side = "left",
+    cluster_columns = FALSE, column_split = col_split,
+    column_title_gp = gpar(fontsize = TEXT_PT, fontface = "bold"), column_gap = unit(2, "mm"),
+    show_column_names = TRUE, column_names_side = "top",
+    column_names_gp = gpar(fontsize = TEXT_PT), column_names_rot = 0, column_names_centered = TRUE,
+    border = TRUE, border_gp = gpar(col = "grey60", lwd = 0.2),
+    rect_gp = gpar(col = "white", lwd = 0.3),
+    cell_fun = function(j, i, x, y, width, height, fill) {
+      if (!is.na(mat[i, j]) && sig[i, j] != "")
+        grid.text(sig[i, j], x, y, gp = gpar(fontsize = HM_STAR_PT, col = "black"))
+    },
+    width = unit(ncol(mat) * HM_COL_W_CM, "cm"), height = unit(n_g * cell_h, "cm"),
+    heatmap_legend_param = list(title = "log2FC\n(TgHD vs WT)",
+      title_gp = gpar(fontsize = TEXT_PT, fontface = "bold"), labels_gp = gpar(fontsize = TEXT_PT),
+      at = c(-2, -1, 0, 1, 2), legend_height = unit(3.5, "cm"), direction = "vertical"),
+    show_heatmap_legend = TRUE)
+
+  .da <- list(column_title = title,
+              column_title_gp = gpar(fontsize = TITLE_PT, fontface = "bold"),
+              heatmap_legend_side = "right",
+              padding = unit(c(2, 8, 4, 2), "mm"))
+  hm_save(ht,
+          base_name = paste0(out_base, "_", script_name),
+          dirs      = out_dir,
+          draw_args = .da)
+  do.call(draw, c(list(ht), .da))
+  gene_csv <- file.path(out_data, paste0(out_base, "_", script_name, ".csv"))
+  write.csv(gd %>% dplyr::mutate(dplyr::across(where(is.numeric), ~round(., 4))),
+            gene_csv, row.names = FALSE)
+  message("  wrote ", gene_csv)
+  invisible(gd)
+}
+
+# ---- Fig 6, complement by function (plus fractalkine) ----
+# Complement supplies the "eat me" tag of the synaptic-pruning module and fractalkine
+# loss removes the brake, so the two sit in one panel. The four complement groups and
+# the within-group order are the co-authors' functional grouping, not a published
+# classification, which the caption states.
+complement_groups <- list(
+  "Recognition / tagging"     = c("C1QA","C1QB","C1QC","C1R","C1S","C4A","C4B","C3","C2","CFB","CFD"),
+  "Anaphylatoxin / receptors" = c("C3AR1","C5AR1","CR1","ITGB2","ITGAM","VSIG4"),
+  "Soluble regulators"        = c("CD55","CD46","CD59","CFH","CFI","SERPING1","CLU"),
+  "Terminal lytic"            = c("C5","C6","C7","C8A","C9"),
+  "Fractalkine"               = c("CX3CL1","CX3CR1")
+)
+build_gene_heatmap(
+  complement_groups,
+  "Complement by function (+ fractalkine)", "fig4_C2_complement_grouped",
+  preserve_order = TRUE,
+  out_dir = c(FIG4_OUTPUT, FIG_MANU_MAIN))
+
+# ---- Fig 6, microglial state ----
+# Hand-written groups rather than the marker sets as stored, because the Results text
+# distinguishes homeostatic markers from general microglial markers while the gene set
+# files both under Homeostatic_Microglia. The grouping follows Paolicelli et al. 2022
+# (Neuron) and is the authors' own, which the caption and Methods state.
+#   Homeostatic         literature-backed homeostatic genes. CSF1R and SLC2A5 belong to
+#                       the Krasemann 2017 homeostatic cluster, CSF1R is also on the
+#                       Paolicelli list of genes downregulated in DAM.
+#   General microglial  AIF1 (IBA1) and ITGAM (CD11b) label homeostatic and
+#                       disease-associated states alike (Paolicelli Table 1), FCER1G,
+#                       APBB1IP, CTSS and CD68 go with them.
+#   IRF5                the interferon-set marker the text calls most significant. It
+#                       belongs to neither group, so it stands alone and its row group is
+#                       named with a single space, which draws no group label.
+#   DAM                 the disease-associated microglia set of Keren-Shaul 2017,
+#                       Krasemann 2017 and Deczkowska 2018. CCL3 and CCL4 are not in these
+#                       sources and are not drawn. The count below is the number the
+#                       Results and the Figure 6 caption must state.
+# The first group wins a shared gene, so TREM2 is drawn once, under DAM. Undetected genes
+# stay as grey rows because the text states which markers were not detected.
+DAM_N_DOCUMENTED <- 18
+microglia_state_groups <- list(
+  "Homeostatic"        = c("TMEM119","CX3CR1","GPR34","P2RY12","SALL1","OLFML3",
+                           "HEXB","CSF1R","SLC2A5"),
+  "General microglial" = c("AIF1","ITGAM","FCER1G","APBB1IP","CTSS","CD68"),
+  " "                  = c("IRF5"),
+  "DAM"                = c("APOE","AXL","B2M","CD9","CD63","CLEC7A",
+                           "CST7","CTSB","CTSD","GPNMB","ITGAX","LGALS3","LGALS3BP",
+                           "LPL","SPP1","TIMP2","TREM2","TYROBP")
+)
+message(sprintf("Microglial state panel: DAM group has %d genes", length(microglia_state_groups$DAM)))
+if (length(microglia_state_groups$DAM) != DAM_N_DOCUMENTED) {
+  stop("The DAM vector has ", length(microglia_state_groups$DAM), " genes, the documented count is ",
+       DAM_N_DOCUMENTED, ". Update the vector or the documented count, and the Results text with it.")
+}
+build_gene_heatmap(
+  microglia_state_groups,
+  "Microglial state", "fig4_C4_microglia_state",
+  preserve_order  = TRUE,
+  out_dir = c(FIG4_OUTPUT, FIG_MANU_MAIN))
+
+# ---- S15, TLR / NF-kB pathway ----
+build_gene_heatmap(list("TLR / NF-kB" = marker_set("TLR_NFkB_standard")),
+  "TLR / NF-kB pathway", "fig4_S3_tlr_nfkb")
+
+# ---- Fig 6, astrocyte reactivity ----
+# Group labels follow Escartin et al. 2021, as in the Results and the caption.
+build_gene_heatmap(list("Inflammation-induced" = marker_set("A1_Neurotoxic_Astrocyte_standard"),
+                        "Ischaemia-induced"    = marker_set("A2_Neuroprotective_Astrocyte_standard"),
+                        "Shared reactive"      = marker_set("Pan_Reactive_Astrocyte_standard")),
+  "Astrocyte reactivity", "fig4_S5_astrocytes",
+  out_dir = c(FIG4_OUTPUT, FIG_MANU_MAIN))
+```
+
+# 8. Session info
+
+```{r session_info}
+sessionInfo()
+```

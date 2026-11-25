@@ -1,0 +1,1888 @@
+---
+title: "Supplementary Tables S1 to S17"
+author: "TgHD Manuscript"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+This script reads the saved objects of the pipeline and writes Supplementary Tables
+S1 to S17 as xlsx files into `manuscript_figures/supp_tables/output/`. It writes
+nothing else. Run it last, after every other script in `scripts_public/`. Every input
+is required, a missing file stops the run and names the script that produces it.
+
+| Table | Content | Read from |
+|---|---|---|
+| S1 | Sample overview | sample overview xlsx (external), sample_metadata.rds |
+| S2 | RNA-seq DEG results, five comparisons | results_*_annotated.rds |
+| S3 | Normalised (VST) and raw count matrices | dds_all.rds, count_data_filtered.rds, gene_annotations.rds |
+| S4 | Proteomics differential abundance (limma, age-normalised) | prot_*_results_age_normalized.rds |
+| S5 | GSEA, every tested pathway, all databases | GSEA_master_results_ALL.rds, extended GSEA, pathway metadata |
+| S6 | Marker gene-set GSEA | gsea_custom_all.rds |
+| S7 | Pathway metadata and theme classification | master pathway metadata |
+| S8 | Cell-type marker gene sets with provenance | marker database, gene summary, add_immune_marker_sets.R |
+| S9 | Splicing events (rMATS) | rMATS outputs (external) |
+| S10 | Positional RBP motif enrichment | rna_map_rbp.rds |
+| S11 | Validation correlations (qPCR, RNA vs protein) | validation CSVs in results/ |
+| S12 | Gene annotations with provenance | gene_annotations.rds |
+| S13 | ChEA3 transcription factor enrichment | ChEA3 exports (external) |
+| S14 | R package versions | sessionInfo() |
+| S15 | Leading-edge gene overlap between KEGG pathways | GSEA_master_results_ALL.rds |
+| S16 | Over-representation analysis of spliced genes | fig5 ORA workbook |
+| S17 | qPCR primer sequences | primer audit workbook (external) |
+
+# 1. Setup
+
+```{r setup, warning = TRUE, message = TRUE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE)
+script_name <- "supp_tables_script"
+
+## Shared configuration. Finds the project root and defines every folder.
+.config <- c("config.R", "../config.R", "../../config.R", "scripts_public/config.R")
+.config <- .config[file.exists(.config)][1]
+if (is.na(.config)) stop("config.R not found. Run from the project root or from scripts_public/.")
+source(.config)
+
+library(DESeq2)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(readr)
+library(readxl)
+library(openxlsx)
+
+# Every table is one xlsx in this folder. Nothing else is written.
+SUPP_OUTPUT <- file.path(SUPP_TABLES_DIR, "output")
+dir.create(SUPP_OUTPUT, showWarnings = FALSE, recursive = TRUE)
+
+# The rMATS outputs come from a splicing pipeline that is not part of this
+# repository. They are read from EXTERNAL_DIR/splicing, see the README.
+SPLICING_DIR <- file.path(EXTERNAL_DIR, "splicing")
+
+# The validation script writes its CSV tables here.
+RESULTS_DIR <- file.path(BASE_DIR, "results")
+```
+
+# 2. Export helpers
+
+```{r export_helpers}
+# Multi-sheet xlsx with a bold, frozen header row. Every sheet must be a data.frame
+# with at least one row. A sheet that cannot be written stops the run instead of
+# being skipped, because a table with a missing sheet looks complete.
+write_styled_xlsx <- function(data_list, filepath, freeze_row = TRUE) {
+  if (length(data_list) == 0 || is.null(names(data_list)) || any(!nzchar(names(data_list)))) {
+    stop("write_styled_xlsx(", basename(filepath), "): the sheet list is empty or has unnamed sheets")
+  }
+
+  wb <- createWorkbook()
+
+  header_style <- createStyle(
+    textDecoration = "bold",
+    fgFill = "#DCE6F1",
+    border = "Bottom",
+    borderColour = "#4472C4",
+    fontColour = "#1F3864"
+  )
+
+  for (sheet_name in names(data_list)) {
+    df <- data_list[[sheet_name]]
+    if (!is.data.frame(df)) {
+      stop("write_styled_xlsx(", basename(filepath), "): sheet ", sheet_name,
+           " is not a data.frame but ", class(df)[1])
+    }
+    if (nrow(df) == 0) {
+      stop("write_styled_xlsx(", basename(filepath), "): sheet ", sheet_name, " has no rows")
+    }
+
+    ## Excel allows 31 characters in a sheet name
+    safe_name <- substr(sheet_name, 1, 31)
+
+    addWorksheet(wb, safe_name)
+    writeData(wb, safe_name, df)
+    addStyle(wb, safe_name, style = header_style,
+             rows = 1, cols = 1:ncol(df), gridExpand = TRUE)
+    setColWidths(wb, safe_name, cols = 1:ncol(df), widths = "auto")
+
+    if (freeze_row) {
+      freezePane(wb, safe_name, firstRow = TRUE)
+    }
+  }
+
+  saveWorkbook(wb, filepath, overwrite = TRUE)
+  message("Wrote ", basename(filepath), ", sheets: ", paste(names(wb), collapse = ", "))
+
+  invisible(filepath)
+}
+
+# One gseaResult (or a bare data.frame) to the ten Table S5 columns. GO objects carry
+# an ONTOLOGY column when run with ont = "ALL", which splits GO into GO_BP, GO_CC and
+# GO_MF. An empty result table is a failure, every comparison tested at least one set.
+.flatten_gseaResult <- function(res, database, organism, dataset, comparison) {
+  where <- paste(database, organism, dataset, comparison, sep = "/")
+  if (methods::is(res, "gseaResult")) {
+    df <- as.data.frame(res@result)
+  } else if (is.data.frame(res)) {
+    df <- res
+  } else {
+    stop(".flatten_gseaResult(", where, "): expected a gseaResult, got ", class(res)[1])
+  }
+  if (nrow(df) == 0) stop(".flatten_gseaResult(", where, "): the result table is empty")
+  db_vec <- if (identical(database, "GO") && "ONTOLOGY" %in% names(df)) {
+    paste0("GO_", df$ONTOLOGY)
+  } else database
+  data.frame(
+    Pathway_ID   = as.character(df$ID),
+    Pathway_Name = as.character(df$Description),
+    Database     = db_vec,
+    Organism     = organism,
+    Dataset      = dataset,
+    Comparison   = comparison,
+    NES          = df$NES,
+    pvalue       = df$pvalue,
+    p.adjust     = df$p.adjust,
+    setSize      = if ("setSize" %in% names(df)) df$setSize else NA_integer_,
+    stringsAsFactors = FALSE
+  )
+}
+
+# Walks a nested GSEA list to any depth. KEGG and Reactome are nested as
+# [[dataset]][[comparison]], the GO objects one level deeper as
+# [[dataset]][[comparison]]$GO_BP and $GO_CC because gseGO ran once per ontology.
+# The ontology is taken from the innermost list name when it is GO_BP, GO_CC or GO_MF.
+.flatten_nested <- function(nested, database, organism, .ds = NULL, .cp = NULL) {
+  where <- paste(database, organism, .ds, .cp, sep = "/")
+  if (is.null(nested)) stop(".flatten_nested(", where, "): the slot is NULL")
+  ## a gseaResult, or a bare data.frame, is a leaf
+  if (methods::is(nested, "gseaResult") || is.data.frame(nested)) {
+    return(.flatten_gseaResult(nested, database, organism, .ds, .cp))
+  }
+  if (!is.list(nested) || is.null(names(nested))) {
+    stop(".flatten_nested(", where, "): expected a named list or a gseaResult, got ", class(nested)[1])
+  }
+  out <- list()
+  for (nm in names(nested)) {
+    child <- nested[[nm]]
+    if (is.null(.ds)) {
+      out[[nm]] <- .flatten_nested(child, database, organism, nm, NULL)
+    } else if (is.null(.cp)) {
+      out[[nm]] <- .flatten_nested(child, database, organism, .ds, nm)
+    } else {
+      db_here <- if (grepl("^GO_(BP|CC|MF)$", nm)) nm else database
+      out[[nm]] <- .flatten_nested(child, db_here, organism, .ds, .cp)
+    }
+  }
+  dplyr::bind_rows(out)
+}
+
+# Full result table of one gseaResult with Dataset and Comparison added. Used for
+# Table S6, which keeps every result column (enrichmentScore, leading_edge,
+# core_enrichment) and not only the ten Table S5 columns.
+flatten_gsea_nested <- function(gsea_obj, dataset_name, comparison_name) {
+  where <- paste(dataset_name, comparison_name, sep = "/")
+  if (inherits(gsea_obj, "gseaResult")) {
+    df <- as.data.frame(gsea_obj)
+  } else if (is.data.frame(gsea_obj)) {
+    df <- gsea_obj
+  } else {
+    stop("flatten_gsea_nested(", where, "): expected a gseaResult, got ", class(gsea_obj)[1])
+  }
+  if (nrow(df) == 0) stop("flatten_gsea_nested(", where, "): the result table is empty")
+  df$Dataset <- dataset_name
+  df$Comparison <- comparison_name
+  df
+}
+```
+
+# 3. Sample overview
+
+```{r load_sample_overview}
+# The internal pig-database export, one row per animal, with sex, birth date, litter
+# and the assays run on each animal. A hand-curated input that no script produces,
+# shipped in EXTERNAL_DIR (see the README).
+sample_overview_path <- file.path(EXTERNAL_DIR,
+                                  "Overview_of_project_samples_with_analyses_pig_database.xlsx")
+sample_overview <- read_required(sample_overview_path,
+                                 producer = "the project sample database export (external input, see README)",
+                                 reader = read_excel)
+
+# The export has trailing spaces in some headers ("proteomics ", "Htt aggregates ",
+# "PBS_wash ") and spaces inside header words. Trim, then turn internal whitespace into
+# dots, so the column names used below ("Htt.aggregates") match.
+names(sample_overview) <- trimws(names(sample_overview))
+names(sample_overview) <- gsub("\\s+", ".", names(sample_overview))
+
+needed_cols <- c("Pig", "Genotype", "Age_Years", "rnaseq_file", "qPCR", "proteomics",
+                 "Htt.aggregates", "cytok", "PBS_wash")
+missing_cols <- setdiff(needed_cols, names(sample_overview))
+if (length(missing_cols) > 0) {
+  stop("Sample overview: missing column(s) ", paste(missing_cols, collapse = ", "),
+       ". Columns present: ", paste(names(sample_overview), collapse = ", "))
+}
+
+# Eight animal IDs carry a leading space (" L428", " T131"). Trim them so they join to
+# the RNA-seq sample IDs.
+sample_overview$Pig      <- trimws(as.character(sample_overview$Pig))
+sample_overview$Genotype <- trimws(as.character(sample_overview$Genotype))
+
+# Sex comes from the one source column whose header starts with "pohlav" (the sex
+# field of the export, values M and F). The grepl matches that header as it is in
+# the file, the header itself is not renamed.
+sex_col <- names(sample_overview)[grepl("^pohlav", names(sample_overview), ignore.case = TRUE)]
+if (length(sex_col) != 1) {
+  stop("Sample overview: expected exactly one column starting with 'pohlav' (sex), found ",
+       length(sex_col), ". Table S1 needs the Sex column.")
+}
+sv <- trimws(as.character(sample_overview[[sex_col]]))
+sample_overview$Sex <- dplyr::case_when(
+  toupper(sv) == "M" ~ "Male",
+  toupper(sv) == "F" ~ "Female",
+  TRUE               ~ NA_character_
+)
+n_missing_sex <- sum(is.na(sample_overview$Sex))
+if (n_missing_sex > 0) {
+  warning(sprintf("Sample overview: %d animals with an unrecognised sex value, kept as NA",
+                  n_missing_sex))
+}
+message(sprintf("Sample overview: %d animals, %d male, %d female",
+                nrow(sample_overview),
+                sum(sample_overview$Sex == "Male", na.rm = TRUE),
+                sum(sample_overview$Sex == "Female", na.rm = TRUE)))
+
+# Sample metadata of the DESeq2 run, the Sample_Info sheet of Table S3.
+sample_metadata <- read_required(file.path(SAVED_OBJECTS, "sample_metadata.rds"),
+                                 producer = "01_rnaseq_DE/rnaseq_DE.Rmd")
+message("sample_metadata: ", nrow(sample_metadata), " samples")
+```
+
+# 4. RNA-seq objects
+
+```{r load_rnaseq}
+# The six annotated DESeq2 result tables. Table S2 reports five of them, the
+# interaction term is loaded with the rest and excluded there.
+deg_files <- list(
+  results_4yo            = "results_4yo_annotated.rds",
+  results_8yo            = "results_8yo_annotated.rds",
+  results_all            = "results_all_annotated.rds",
+  results_wt_aging       = "results_wt_aging_annotated.rds",
+  results_tg_progression = "results_tg_progression_annotated.rds",
+  results_interaction    = "results_interaction_annotated.rds"
+)
+deg_results <- lapply(deg_files, function(f) {
+  read_required(file.path(SAVED_OBJECTS, f), producer = "01_rnaseq_DE/rnaseq_DE.Rmd")
+})
+
+message("DESeq2 results loaded, genes and DEGs (FDR < 0.05) per comparison")
+print(data.frame(
+  comparison = names(deg_results),
+  n_genes    = vapply(deg_results, nrow, integer(1)),
+  n_DEG      = vapply(deg_results, function(df) sum(df$padj < 0.05, na.rm = TRUE), integer(1)),
+  row.names  = NULL
+))
+
+dds_all <- read_required(file.path(SAVED_OBJECTS, "dds_all.rds"),
+                         producer = "01_rnaseq_DE/rnaseq_DE.Rmd")
+count_data_filtered <- read_required(file.path(SAVED_OBJECTS, "count_data_filtered.rds"),
+                                     producer = "01_rnaseq_DE/rnaseq_DE.Rmd")
+gene_annotations <- read_required(file.path(SAVED_OBJECTS, "gene_annotations.rds"),
+                                  producer = "01_rnaseq_DE/rnaseq_DE.Rmd")
+message(sprintf("dds_all %d genes x %d samples, count_data_filtered %d x %d, gene_annotations %d genes",
+                nrow(dds_all), ncol(dds_all),
+                nrow(count_data_filtered), ncol(count_data_filtered),
+                nrow(gene_annotations)))
+```
+
+# 5. Proteomics
+
+```{r load_proteomics}
+# The three limma contrasts of the age-normalised proteomics, the data set the
+# figures use. The names are the sheet names of Table S4.
+prot_limma_files <- c(
+  "4yo_TgHDvsWT" = "prot_4yo_results_age_normalized.rds",
+  "8yo_TgHDvsWT" = "prot_8yo_results_age_normalized.rds",
+  "Old_TgHDvsWT" = "prot_old_results_age_normalized.rds"
+)
+prot_limma <- lapply(prot_limma_files, function(f) {
+  read_required(file.path(SAVED_OBJECTS, f), producer = "02_proteomics_DE/proteomics_DE.Rmd")
+})
+message("Proteomics limma tables loaded: ",
+        paste(sprintf("%s %d proteins", names(prot_limma), vapply(prot_limma, nrow, integer(1))),
+              collapse = ", "))
+```
+
+# 6. GSEA results and pathway metadata
+
+```{r load_gsea}
+# Every tested pathway of the standard databases (GO, KEGG, Reactome, pig and human
+# gene sets), from the one GSEA run at pvalueCutoff = 1. Table S5 reports every tested
+# pathway with a Significant flag, so that every fraction in the text has its
+# denominator.
+gsea_master_ALL <- read_required(file.path(GSEA_DIR, "GSEA_master_results_ALL.rds"),
+                                 producer = "04_gsea/gsea_main.Rmd")
+
+# Marker gene-set GSEA (Table S6), also every tested set.
+gsea_custom <- read_required(file.path(GSEA_DIR, "gsea_custom_all.rds"),
+                             producer = "04_gsea/gsea_main.Rmd")
+
+# Hallmark, MitoCarta and WikiPathways (human gene sets), nested by database and then
+# by dataset id (RNA_4yo, Prot_agenorm_old, ...), every tested pathway.
+# EXTENDED_GSEA_NESTED is the shipped copy of the manuscript run (README section 4.6).
+ext_nested <- read_required(EXTENDED_GSEA_NESTED)
+
+# Theme and HD relevance per pathway (Table S7, and the theme columns of Table S5).
+pathway_metadata <- read_required(PATHWAY_META_RDS,
+                                  producer = "05_pathway_metadata/pathway_metadata.Rmd")
+message(sprintf("pathway_metadata: %d pathways, %d themes, %d HD relevant",
+                nrow(pathway_metadata), length(unique(pathway_metadata$Master_Theme)),
+                sum(pathway_metadata$HD_Relevant, na.rm = TRUE)))
+
+## ---- Flatten the standard databases ----
+gsea_parts <- list()
+gsea_parts$go_pig     <- .flatten_nested(gsea_master_ALL$go_pig,     "GO",       "pig")
+gsea_parts$go_human   <- .flatten_nested(gsea_master_ALL$go_human,   "GO",       "human")
+gsea_parts$kegg_pig   <- .flatten_nested(gsea_master_ALL$kegg_pig,   "KEGG",     "pig")
+gsea_parts$kegg_human <- .flatten_nested(gsea_master_ALL$kegg_human, "KEGG",     "human")
+gsea_parts$reactome   <- .flatten_nested(gsea_master_ALL$reactome,   "Reactome", "human")
+
+## ---- Flatten the extended databases ----
+## The dataset id encodes data set and comparison, e.g. "RNA_4yo", "Prot_agenorm_8yo".
+## Hallmark, MitoCarta and WikiPathways are human gene sets and are tagged human.
+ext_db_map <- c(hallmark = "Hallmark", mitocarta = "MitoCarta", wikipathways = "WikiPathways")
+.parse_dsid <- function(id) {
+  if (grepl("^RNA_", id))          return(c("rnaseq",       sub("^RNA_", "", id)))
+  if (grepl("^Prot_agenorm_", id)) return(c("prot_agenorm", sub("^Prot_agenorm_", "", id)))
+  if (grepl("^Prot_normall_", id)) return(c("prot_normall", sub("^Prot_normall_", "", id)))
+  stop("Extended GSEA: unrecognised dataset id ", id)
+}
+for (slot in names(ext_db_map)) {
+  lst <- ext_nested[[slot]]
+  if (is.null(lst)) stop("Extended GSEA object has no ", slot, " slot")
+  for (dsid in names(lst)) {
+    pc <- .parse_dsid(dsid)
+    gsea_parts[[paste0("ext_", slot, "_", dsid)]] <-
+      .flatten_gseaResult(lst[[dsid]], ext_db_map[[slot]], "human", pc[1], pc[2])
+  }
+}
+
+gsea_fresh <- dplyr::bind_rows(gsea_parts)
+
+## ---- The (Database, Organism) combinations Table S5 reports ----
+## This explicit list replaces a filter that inherited the combinations of an earlier
+## merged file. It names every combination the pipeline tests. A combination that
+## turns up in the flattened results but is not listed, or a listed one that is
+## missing, stops the run, so a database can neither appear in nor disappear from
+## Table S5 unnoticed. To exclude a combination on purpose, remove it from the list
+## and turn the first stop below into a filter.
+S5_INCLUDED <- data.frame(
+  Database = c("KEGG", "KEGG", "GO_BP", "GO_BP", "GO_CC", "GO_CC",
+               "Reactome", "Hallmark", "WikiPathways", "MitoCarta"),
+  Organism = c("pig", "human", "pig", "human", "pig", "human",
+               "human", "human", "human", "human"),
+  stringsAsFactors = FALSE
+)
+fresh_combos <- unique(gsea_fresh[, c("Database", "Organism")])
+unlisted <- dplyr::anti_join(fresh_combos, S5_INCLUDED, by = c("Database", "Organism"))
+if (nrow(unlisted) > 0) {
+  stop("Table S5: (Database, Organism) combination(s) in the GSEA objects but not in S5_INCLUDED: ",
+       paste(sprintf("%s/%s", unlisted$Database, unlisted$Organism), collapse = ", "))
+}
+absent <- dplyr::anti_join(S5_INCLUDED, fresh_combos, by = c("Database", "Organism"))
+if (nrow(absent) > 0) {
+  stop("Table S5: combination(s) listed in S5_INCLUDED but missing from the GSEA objects: ",
+       paste(sprintf("%s/%s", absent$Database, absent$Organism), collapse = ", "))
+}
+gsea_annotated <- gsea_fresh
+
+## ---- Theme and HD relevance from the pathway metadata ----
+n_rows_before <- nrow(gsea_annotated)
+gsea_annotated <- gsea_annotated %>%
+  dplyr::left_join(
+    pathway_metadata %>% dplyr::select(Pathway_ID, Organism, Master_Theme, HD_Relevant),
+    by = c("Pathway_ID", "Organism")
+  ) %>%
+  dplyr::mutate(
+    Master_Theme = ifelse(is.na(Master_Theme), "Other", Master_Theme),
+    HD_Relevant  = ifelse(is.na(HD_Relevant), FALSE, HD_Relevant)
+  )
+if (nrow(gsea_annotated) != n_rows_before) {
+  stop(sprintf("Table S5: the metadata join changed the row count (%d to %d), duplicated Pathway_ID and Organism in the pathway metadata",
+               n_rows_before, nrow(gsea_annotated)))
+}
+message(sprintf("gsea_annotated: %d rows, %d with a named theme. Databases: %s",
+                nrow(gsea_annotated), sum(gsea_annotated$Master_Theme != "Other"),
+                paste(sort(unique(gsea_annotated$Database)), collapse = ", ")))
+```
+
+# 7. Cell-type marker gene sets
+
+```{r load_markers}
+marker_genesets <- read_required(
+  MARKER_SETS_RDS,
+  producer = "03_markers/markers_to_GSEA_lists.Rmd, then add_immune_marker_sets.R and add_compartment_marker_sets.R")
+marker_geneset_metadata <- read_required(
+  MARKER_META_RDS,
+  producer = "03_markers/markers_to_GSEA_lists.Rmd, then add_immune_marker_sets.R and add_compartment_marker_sets.R")
+
+# The M1 and M2 microglia sets stay in the marker database but are not reported in
+# Tables S6 and S8. They were superseded by the DAM set, and Paolicelli et al. 2022
+# (Neuron) advise against the M1/M2 labels.
+DROP_SET_PATTERN <- "^M[12]_(Proinflammatory|Antiinflammatory)_Microglia"
+drop_nm <- grep(DROP_SET_PATTERN, names(marker_genesets), value = TRUE)
+if (length(drop_nm) == 0) warning("M1/M2 drop: no matching sets found in marker_genesets")
+marker_genesets <- marker_genesets[setdiff(names(marker_genesets), drop_nm)]
+n0 <- nrow(marker_geneset_metadata)
+marker_geneset_metadata <- marker_geneset_metadata[
+  !grepl(DROP_SET_PATTERN, marker_geneset_metadata$set_name), , drop = FALSE]
+message(sprintf("marker_genesets: %d sets after dropping %d M1/M2 sets (%s), metadata %d rows after dropping %d",
+                length(marker_genesets), length(drop_nm), paste(drop_nm, collapse = ", "),
+                nrow(marker_geneset_metadata), n0 - nrow(marker_geneset_metadata)))
+
+# Gene-level summary of the marker compilation (number of source tables, cell types,
+# detection in the pig RNA-seq and proteomics), joined into the gene sheets of Table S8.
+markers_gene_summary <- read_required(
+  file.path(MARKERS_DIR, "data", "merged", "260205_gene_summary_with_omics.rds"),
+  producer = "03_markers/91_add_omics_and_summaries.R")
+message("markers_gene_summary: ", nrow(markers_gene_summary), " genes")
+```
+
+# 8. Splicing (rMATS)
+
+```{r load_splicing}
+# Three rMATS outputs. The splicing pipeline is not part of this repository, so they
+# are external inputs in EXTERNAL_DIR/splicing (see the README).
+rmats_summary <- read_required(file.path(SPLICING_DIR, "rmats_summary_table.csv"),
+                               producer = "the rMATS summary step (external input, see README)",
+                               reader = read_csv, show_col_types = FALSE)
+message(sprintf("rmats_summary: %d rows. Comparisons: %s. Event types: %s",
+                nrow(rmats_summary),
+                paste(unique(rmats_summary$Comparison), collapse = ", "),
+                paste(unique(rmats_summary$EventType), collapse = ", ")))
+
+all_rmats_results <- read_required(file.path(SPLICING_DIR, "all_rmats_results.rds"),
+                                   producer = "the rMATS pipeline (external input, see README)")
+message("all_rmats_results: class ", class(all_rmats_results)[1],
+        if (is.list(all_rmats_results) && !is.data.frame(all_rmats_results))
+          paste0(", elements: ", paste(names(all_rmats_results), collapse = ", ")) else "")
+
+# Per-event detail of the significant events. The sheet is named, a workbook without
+# it is the wrong file.
+sig_xlsx_path <- file.path(SPLICING_DIR, "250523_all_significant_events_by_splice_type.xlsx")
+sig_sheets <- read_required(sig_xlsx_path,
+                            producer = "the rMATS significant-events export (external input, see README)",
+                            reader = excel_sheets)
+if (!"All_Significant_Events" %in% sig_sheets) {
+  stop("Sheet All_Significant_Events not found in ", basename(sig_xlsx_path),
+       ". Sheets present: ", paste(sig_sheets, collapse = ", "))
+}
+sig_events_excel <- read_excel(sig_xlsx_path, sheet = "All_Significant_Events")
+message("sig_events_excel: ", nrow(sig_events_excel), " events")
+```
+
+# 9. Positional RNA map bundle
+
+```{r load_rna_map}
+# Written by 07_rna_map/rna_map_intronic.R at the end of 07_rna_map/run_all.R. The
+# elements tests, summary and families become the sheets of Table S10. The bundle
+# holds tests/summary/families/runs/positions/thresholds.
+rna_map <- read_required(file.path(SOURCES_DIR, "rna_map_rbp.rds"),
+                         producer = "07_rna_map/run_all.R")
+for (el in c("tests", "summary", "families")) {
+  if (is.null(rna_map[[el]])) {
+    stop("rna_map_rbp.rds is missing the $", el, " element. Re-run 07_rna_map/run_all.R.")
+  }
+}
+# The Overview sheet of Table S10 describes the intronic-only run, so another bundle
+# would make the table contradict itself.
+if (!identical(rna_map$positions$tested, "intronic only")) {
+  stop("rna_map$positions$tested is not \"intronic only\". This is not the bundle Table S10 describes.")
+}
+message(sprintf("rna_map bundle: tests %d, summary %d, families %d rows, built by %s on %s",
+                nrow(rna_map$tests), nrow(rna_map$summary), nrow(rna_map$families),
+                rna_map$built_by, rna_map$built_on))
+```
+
+# 10. Validation correlations
+
+```{r load_validation}
+# The validation script writes one CSV per table into results/. They are the record
+# Table S11 is built from.
+read_validation_csv <- function(name) {
+  read_required(file.path(RESULTS_DIR, name),
+                producer = "06_validation/validation_correlations.Rmd",
+                reader = read.csv, stringsAsFactors = FALSE)
+}
+
+qpcr_validation      <- read_validation_csv("supp_table_qPCR_8yo_vs_RNAseq.csv")
+qpcr_7yo_validation  <- read_validation_csv("supp_table_qPCR_7yo_vs_RNAseq.csv")
+rna_prot_genelevel   <- read_validation_csv("supp_table_gene_level_RNA_vs_protein_FC.csv")
+rna_prot_samplelevel <- read_validation_csv("supp_table_per_animal_RNA_protein_correlation.csv")
+rna_prot_pathway_nes <- read_validation_csv("supp_table_pathway_NES_RNA_vs_protein.csv")
+
+message(sprintf("qPCR 8yo %d genes, qPCR 7yo %d genes, RNA-protein gene level %d genes, sample level %d animals, pathway NES %d pooled pathways",
+                nrow(qpcr_validation), nrow(qpcr_7yo_validation), nrow(rna_prot_genelevel),
+                nrow(rna_prot_samplelevel), nrow(rna_prot_pathway_nes)))
+
+## ---- Pathway NES, significant in both data sets, human ortholog gene sets only ----
+## The manuscript quotes the human ortholog gene sets (Methods, Results 3.1.2). The CSV
+## pools five databases, two of which (kegg_pig, go_pig) add pathways from a second
+## annotation universe. The sheet and the summary are restricted here, and the fig1
+## panel S4C applies the same filter, so figure, table and text agree.
+HUMAN_NES_DBS <- c("kegg_human", "go_human", "reactome")
+stopifnot(all(c("pathway", "database", "NES_rna", "NES_prot") %in% names(rna_prot_pathway_nes)))
+n_pooled <- nrow(rna_prot_pathway_nes)
+rna_prot_pathway_nes <- rna_prot_pathway_nes %>%
+  dplyr::filter(database %in% HUMAN_NES_DBS) %>%
+  dplyr::arrange(pathway, database) %>%
+  dplyr::distinct(pathway, .keep_all = TRUE)
+if (nrow(rna_prot_pathway_nes) == 0) stop("Pathway NES: no human ortholog pathways left, check the database labels")
+.r_h <- cor(rna_prot_pathway_nes$NES_rna, rna_prot_pathway_nes$NES_prot,
+            method = "pearson", use = "complete.obs")
+nes_corr_summary <- rna_prot_pathway_nes %>%
+  dplyr::group_by(database) %>%
+  dplyr::summarise(pearson_r = cor(NES_rna, NES_prot, method = "pearson", use = "complete.obs"),
+                   n_pathways = dplyr::n(), .groups = "drop") %>%
+  dplyr::bind_rows(data.frame(database = "COMBINED human ortholog (unique)",
+                              pearson_r = .r_h, n_pathways = nrow(rna_prot_pathway_nes),
+                              stringsAsFactors = FALSE)) %>%
+  as.data.frame()
+message(sprintf("Pathway NES: %d pooled pathways, %d human ortholog pathways significant in both, combined r = %.3f",
+                n_pooled, nrow(rna_prot_pathway_nes), .r_h))
+
+## ---- Pathway NES, every pathway tested in both data sets ----
+## The significant-in-both selection above removes every NES near zero and inflates
+## Pearson r. The validation script therefore also joins the all-tested GSEA master
+## and writes two CSVs, every pathway tested in both data sets (human ortholog sets)
+## with significance flags, and a summary by subset. Supplementary Fig. S4C plots the
+## same data, so a missing file stops here and the two cannot drift apart.
+rna_prot_pathway_nes_all <- read_validation_csv("supp_table_pathway_NES_all_tested_RNA_vs_protein.csv")
+nes_all_tested_summary   <- read_validation_csv("supp_table_NES_all_tested_summary.csv")
+need_cols <- c("pathway", "database", "NES_rna", "p.adjust_rna", "NES_prot", "p.adjust_prot",
+               "sig_rna", "sig_prot", "sig_both", "same_sign")
+missing_cols <- setdiff(need_cols, names(rna_prot_pathway_nes_all))
+if (length(missing_cols) > 0) {
+  stop("All-tested pathway NES CSV: missing column(s) ", paste(missing_cols, collapse = ", "))
+}
+if (!all(rna_prot_pathway_nes_all$database %in% HUMAN_NES_DBS)) {
+  stop("All-tested pathway NES CSV: unexpected database label(s) ",
+       paste(setdiff(unique(rna_prot_pathway_nes_all$database), HUMAN_NES_DBS), collapse = ", "))
+}
+if (sum(rna_prot_pathway_nes_all$sig_both) != nrow(rna_prot_pathway_nes)) {
+  warning(sprintf("%d pathways significant in both in the all-tested table, %d in the significant-in-both sheet. Check the two GSEA masters.",
+                  sum(rna_prot_pathway_nes_all$sig_both), nrow(rna_prot_pathway_nes)))
+}
+message(sprintf("All-tested pathway NES: %d pathways tested in both, %d significant in both, %d of those with the same sign",
+                nrow(rna_prot_pathway_nes_all), sum(rna_prot_pathway_nes_all$sig_both),
+                sum(rna_prot_pathway_nes_all$same_sign[rna_prot_pathway_nes_all$sig_both])))
+```
+
+# 11. Table S1, sample overview
+
+```{r table_s01_sample_overview}
+S1_sheets <- list()
+
+## ---- Sheet 1: clean sample table ----
+sample_clean <- sample_overview %>%
+  dplyr::select(
+    Animal_ID = Pig,
+    Genotype,
+    Age_Years,
+    Sex,
+    rnaseq_file, qPCR, proteomics, Htt.aggregates, cytok, PBS_wash
+  ) %>%
+  dplyr::mutate(
+    Age_Group = dplyr::case_when(
+      Age_Years < 6 ~ "Young (4 years)",
+      TRUE ~ "Old (7-9 years)"
+    ),
+    Genotype = dplyr::case_when(
+      Genotype == "tg" ~ "TgHD",
+      Genotype == "wt" ~ "Wild-type",
+      TRUE ~ Genotype
+    )
+  ) %>%
+  ## The assay columns of the export become Yes/No flags, each replacing its source
+  ## column. The flag order is the column order of the sheet.
+  dplyr::mutate(
+    RNA_sequencing   = ifelse(!is.na(rnaseq_file), "Yes", "No"),
+    Proteomics       = ifelse(!is.na(proteomics), "Yes", "No"),
+    qPCR_validation  = ifelse(!is.na(qPCR), "Yes", "No"),
+    HTT_aggregation  = ifelse(!is.na(Htt.aggregates), "Yes", "No"),
+    CSF_cytokines    = dplyr::case_when(
+      cytok == "cytok" ~ "Yes",
+      cytok == "cytok?" ~ "Pending",
+      TRUE ~ "No"
+    ),
+    PBS_wash_control = ifelse(PBS_wash == "PBS_yes", "Yes", "No")
+  ) %>%
+  dplyr::select(-rnaseq_file, -proteomics, -qPCR, -Htt.aggregates, -cytok, -PBS_wash) %>%
+  dplyr::arrange(Age_Group, Genotype, Animal_ID)
+
+S1_sheets[["Sample_Overview"]] <- sample_clean
+
+## ---- Sheet 2: group summary ----
+sample_summary <- sample_clean %>%
+  dplyr::group_by(Age_Group, Genotype) %>%
+  dplyr::summarise(
+    N_animals = dplyr::n(),
+    N_RNAseq = sum(RNA_sequencing == "Yes", na.rm = TRUE),
+    .groups = "drop"
+  )
+S1_sheets[["Group_Summary"]] <- sample_summary
+
+message(sprintf("Table S1: %d animals, %d groups", nrow(sample_clean), nrow(sample_summary)))
+
+s1_path <- file.path(SUPP_OUTPUT, paste0("TableS1_sample_overview_", script_name, ".xlsx"))
+write_styled_xlsx(S1_sheets, s1_path)
+```
+
+# 12. Table S2, RNA-seq DEG results
+
+```{r table_s02_deg_results}
+S2_sheets <- list()
+
+## The exported columns. The result tables have no gene_name column, the symbol is
+## gene_symbol.
+deg_export_cols <- c("ensembl_gene_id", "gene_symbol",
+                     "baseMean", "log2FoldChange", "lfcSE",
+                     "stat", "pvalue", "padj")
+
+comparison_labels <- c(
+  results_4yo            = "4yo_TgHDvsWT",
+  results_8yo            = "8yo_TgHDvsWT",
+  results_all            = "All_TgHDvsWT",
+  results_wt_aging       = "WT_Aging",
+  results_tg_progression = "TgHD_Progression",
+  results_interaction    = "Interaction"
+)
+
+## The age-by-genotype interaction is not one of the five comparisons the Methods
+## describe and the text never uses it, so Table S2 carries neither an Interaction
+## sheet nor an Interaction row in DEG_Summary. The object stays loaded for nothing
+## else, only this table drops it.
+S2_comparisons <- setdiff(names(deg_results), "results_interaction")
+
+for (nm in S2_comparisons) {
+  df <- deg_results[[nm]]
+  missing_cols <- setdiff(deg_export_cols, names(df))
+  if (length(missing_cols) > 0) {
+    stop("Table S2: ", nm, " is missing column(s) ", paste(missing_cols, collapse = ", "))
+  }
+  S2_sheets[[comparison_labels[[nm]]]] <- df %>%
+    dplyr::select(all_of(deg_export_cols)) %>%
+    dplyr::arrange(pvalue)
+}
+
+## DEG summary sheet, first in the workbook
+deg_summary <- data.frame(
+  Comparison = character(),
+  Total_Tested = integer(),
+  DEGs_FDR005 = integer(),
+  Upregulated = integer(),
+  Downregulated = integer(),
+  stringsAsFactors = FALSE
+)
+
+for (nm in S2_comparisons) {
+  df <- deg_results[[nm]]
+  sig <- df %>% dplyr::filter(!is.na(padj) & padj < 0.05)
+  deg_summary <- rbind(deg_summary, data.frame(
+    Comparison = comparison_labels[[nm]],
+    Total_Tested = nrow(df),
+    DEGs_FDR005 = nrow(sig),
+    Upregulated = sum(sig$log2FoldChange > 0, na.rm = TRUE),
+    Downregulated = sum(sig$log2FoldChange < 0, na.rm = TRUE),
+    stringsAsFactors = FALSE
+  ))
+}
+
+S2_sheets <- c(list(DEG_Summary = deg_summary), S2_sheets)
+if ("Interaction" %in% c(names(S2_sheets), deg_summary$Comparison)) {
+  stop("Table S2 still carries the Interaction comparison, which is excluded from this table")
+}
+
+message("Table S2 DEG summary")
+print(deg_summary, row.names = FALSE)
+
+s2_path <- file.path(SUPP_OUTPUT, paste0("TableS2_DEG_results_", script_name, ".xlsx"))
+write_styled_xlsx(S2_sheets, s2_path)
+```
+
+# 13. Table S3, normalised and raw count matrices
+
+```{r table_s03_count_matrix}
+S3_sheets <- list()
+
+vst_all <- vst(dds_all, blind = TRUE)
+vst_counts <- assay(vst_all)
+
+## Gene annotation columns put in front of the sample columns
+annot_cols <- c("ensembl_gene_id", "gene_symbol")
+stopifnot(all(annot_cols %in% names(gene_annotations)))
+annot_join <- gene_annotations %>% dplyr::select(all_of(annot_cols))
+
+vst_df <- as.data.frame(vst_counts)
+vst_df$ensembl_gene_id <- rownames(vst_df)
+vst_df <- vst_df %>% dplyr::left_join(annot_join, by = "ensembl_gene_id")
+sample_cols <- setdiff(names(vst_df), annot_cols)
+vst_df <- vst_df %>% dplyr::select(all_of(annot_cols), all_of(sample_cols))
+S3_sheets[["VST_Counts"]] <- vst_df
+
+raw_df <- as.data.frame(count_data_filtered)
+raw_df$ensembl_gene_id <- rownames(raw_df)
+raw_df <- raw_df %>%
+  dplyr::left_join(annot_join, by = "ensembl_gene_id") %>%
+  dplyr::select(all_of(annot_cols), everything())
+S3_sheets[["Raw_Counts"]] <- raw_df
+
+S3_sheets[["Sample_Info"]] <- as.data.frame(sample_metadata)
+
+message(sprintf("Table S3: VST %d genes x %d samples, raw counts %d genes x %d samples, %d samples in Sample_Info",
+                nrow(vst_df), ncol(vst_df) - length(annot_cols),
+                nrow(raw_df), ncol(raw_df) - length(annot_cols),
+                nrow(sample_metadata)))
+
+s3_path <- file.path(SUPP_OUTPUT, paste0("TableS3_count_matrix_", script_name, ".xlsx"))
+write_styled_xlsx(S3_sheets, s3_path)
+```
+
+# 14. Table S4, proteomics differential abundance (limma, age-normalised)
+
+```{r table_s04_proteomics_limma}
+S4_sheets <- list()
+
+## The exported columns of the limma tables.
+prot_export_cols <- c("protein_id", "gene_symbol", "logFC", "fold_change",
+                      "AveExpr", "t", "P.Value", "adj.P.Val", "B",
+                      "direction", "significant_fdr")
+
+prot_dap_summary <- data.frame(
+  Comparison = character(),
+  Total_Tested = integer(),
+  DAPs_FDR005 = integer(),
+  DAPs_Up = integer(),
+  DAPs_Down = integer(),
+  Nominal_p005 = integer(),
+  stringsAsFactors = FALSE
+)
+
+for (nm in names(prot_limma)) {
+  df <- prot_limma[[nm]]
+  missing_cols <- setdiff(prot_export_cols, names(df))
+  if (length(missing_cols) > 0) {
+    stop("Table S4: ", nm, " is missing column(s) ", paste(missing_cols, collapse = ", "))
+  }
+
+  S4_sheets[[nm]] <- df %>%
+    dplyr::select(all_of(prot_export_cols)) %>%
+    dplyr::arrange(P.Value)
+
+  n_fdr <- sum(df$adj.P.Val < 0.05, na.rm = TRUE)
+  n_fdr_up <- sum(df$adj.P.Val < 0.05 & df$logFC > 0, na.rm = TRUE)
+  n_fdr_down <- sum(df$adj.P.Val < 0.05 & df$logFC < 0, na.rm = TRUE)
+  n_nominal <- sum(df$P.Value < 0.05, na.rm = TRUE)
+
+  prot_dap_summary <- rbind(prot_dap_summary, data.frame(
+    Comparison = nm,
+    Total_Tested = nrow(df),
+    DAPs_FDR005 = n_fdr,
+    DAPs_Up = n_fdr_up,
+    DAPs_Down = n_fdr_down,
+    Nominal_p005 = n_nominal,
+    stringsAsFactors = FALSE
+  ))
+}
+
+S4_sheets <- c(list(DAP_Summary = prot_dap_summary), S4_sheets)
+
+message("Table S4 DAP summary")
+print(prot_dap_summary, row.names = FALSE)
+
+s4_path <- file.path(SUPP_OUTPUT, paste0("TableS4_proteomics_limma_", script_name, ".xlsx"))
+write_styled_xlsx(S4_sheets, s4_path)
+```
+
+# 15. Table S5, GSEA, every tested pathway
+
+```{r table_s05_gsea_all_tested}
+S5_sheets <- list()
+
+gsea_export_cols <- c("Pathway_ID", "Pathway_Name", "Database", "Organism",
+                      "Dataset", "Comparison",
+                      "NES", "pvalue", "p.adjust", "setSize",
+                      "Master_Theme", "HD_Relevant")
+stopifnot(all(gsea_export_cols %in% names(gsea_annotated)))
+
+gsea_export <- gsea_annotated %>%
+  dplyr::select(all_of(gsea_export_cols)) %>%
+  ## Explicit flag. The table carries every tested pathway, so presence in the table
+  ## does not mean significance.
+  dplyr::mutate(Significant = !is.na(p.adjust) & p.adjust < 0.05) %>%
+  dplyr::arrange(Database, Comparison, pvalue)
+
+## ---- One sheet per database ----
+for (db in sort(unique(gsea_export$Database))) {
+  db_df <- gsea_export %>% dplyr::filter(Database == db)
+  safe_db <- gsub("[^A-Za-z0-9_]", "_", db)
+  safe_db <- substr(safe_db, 1, 28)
+  S5_sheets[[safe_db]] <- db_df
+}
+
+## ---- Summary sheet, per database, data set and comparison ----
+gsea_summary <- gsea_export %>%
+  dplyr::group_by(Database, Dataset, Comparison) %>%
+  dplyr::summarise(
+    N_pathways = dplyr::n(),
+    N_significant = sum(p.adjust < 0.05, na.rm = TRUE),
+    N_up = sum(NES > 0 & p.adjust < 0.05, na.rm = TRUE),
+    N_down = sum(NES < 0 & p.adjust < 0.05, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  dplyr::arrange(Database, Dataset, Comparison)
+
+## ---- Tested versus significant, per database, organism, data set, comparison and theme ----
+## Every fraction quoted in the text ("x of y pathways") has its denominator here. One
+## row per theme, plus an "All themes" row per database, organism, data set and
+## comparison. Direction follows the sign of NES among the significant pathways.
+count_tested <- function(df, ...) {
+  df %>%
+    dplyr::group_by(...) %>%
+    dplyr::summarise(
+      N_tested      = dplyr::n(),
+      N_significant = sum(Significant),
+      N_up          = sum(Significant & NES > 0, na.rm = TRUE),
+      N_down        = sum(Significant & NES < 0, na.rm = TRUE),
+      .groups = "drop"
+    )
+}
+tested_by_theme <- count_tested(gsea_export, Database, Organism, Dataset, Comparison, Master_Theme)
+tested_all <- count_tested(gsea_export, Database, Organism, Dataset, Comparison) %>%
+  dplyr::mutate(Master_Theme = "All themes")
+tested_vs_significant <- dplyr::bind_rows(tested_all, tested_by_theme) %>%
+  dplyr::mutate(
+    Pct_significant = round(100 * N_significant / N_tested, 1),
+    .all_first = ifelse(Master_Theme == "All themes", 0L, 1L)
+  ) %>%
+  dplyr::arrange(Database, Organism, Dataset, Comparison, .all_first,
+                 dplyr::desc(N_significant), Master_Theme) %>%
+  dplyr::select(Database, Organism, Dataset, Comparison, Master_Theme,
+                N_tested, N_significant, N_up, N_down, Pct_significant)
+
+S5_sheets <- c(list(GSEA_Summary = gsea_summary,
+                    Tested_vs_Significant = tested_vs_significant),
+               S5_sheets)
+
+message(sprintf("Table S5: %d rows, %d significant at FDR < 0.05", nrow(gsea_export), sum(gsea_export$Significant)))
+print(gsea_export %>%
+        dplyr::group_by(Database) %>%
+        dplyr::summarise(n_rows = dplyr::n(), n_significant = sum(Significant), .groups = "drop") %>%
+        as.data.frame(), row.names = FALSE)
+
+s5_path <- file.path(SUPP_OUTPUT, paste0("TableS5_GSEA_all_", script_name, ".xlsx"))
+write_styled_xlsx(S5_sheets, s5_path)
+```
+
+# 16. Table S6, marker gene-set GSEA
+
+```{r table_s06_marker_gsea}
+S6_sheets <- list()
+
+all_custom_rows <- list()
+for (dataset in names(gsea_custom)) {
+  for (comp in names(gsea_custom[[dataset]])) {
+    all_custom_rows[[paste(dataset, comp, sep = "_")]] <-
+      flatten_gsea_nested(gsea_custom[[dataset]][[comp]], dataset, comp)
+  }
+}
+
+custom_combined <- dplyr::bind_rows(all_custom_rows) %>%
+  dplyr::mutate(
+    Tier = dplyr::case_when(
+      str_detect(ID, "_core$") ~ "core",
+      str_detect(ID, "_standard$") ~ "standard",
+      str_detect(ID, "_extended$") ~ "extended",
+      TRUE ~ "unknown"
+    ),
+    Marker_Name = str_remove(ID, "_(core|standard|extended)$"),
+    Significant = !is.na(p.adjust) & p.adjust < 0.05
+  ) %>%
+  ## the M1/M2 sets are not reported, see DROP_SET_PATTERN
+  dplyr::filter(!grepl(DROP_SET_PATTERN, Marker_Name)) %>%
+  dplyr::select(
+    Marker_Set = ID, Marker_Name, Tier,
+    Dataset, Comparison,
+    NES, pvalue, p.adjust, setSize,
+    Significant,
+    any_of(c("enrichmentScore", "rank", "leading_edge",
+             "core_enrichment"))
+  ) %>%
+  dplyr::arrange(Marker_Name, Tier, Dataset, Comparison)
+
+## An NA p.adjust counts as not significant. The count says whether that rule ever
+## applies in this table.
+n_na_padj <- sum(is.na(custom_combined$p.adjust))
+message(sprintf("Table S6: %d rows, %d unique markers, %d significant (FDR < 0.05), %d rows with NA p.adjust",
+                nrow(custom_combined), length(unique(custom_combined$Marker_Name)),
+                sum(custom_combined$Significant), n_na_padj))
+
+S6_sheets[["All_Custom_GSEA"]] <- custom_combined
+
+## Summary pivot: marker by comparison with NES, standard tier only
+custom_summary <- custom_combined %>%
+  dplyr::filter(Tier == "standard") %>%
+  dplyr::mutate(
+    Dataset_Comparison = paste(Dataset, Comparison, sep = "_"),
+    NES_display = sprintf("%.2f%s", NES,
+                          ifelse(Significant, "*", ""))
+  ) %>%
+  dplyr::select(Marker_Name, Dataset_Comparison, NES_display) %>%
+  tidyr::pivot_wider(
+    names_from = Dataset_Comparison,
+    values_from = NES_display,
+    values_fill = ""
+  )
+
+S6_sheets <- c(list(Summary_Standard = custom_summary), S6_sheets)
+
+s6_path <- file.path(SUPP_OUTPUT, paste0("TableS6_custom_marker_GSEA_", script_name, ".xlsx"))
+write_styled_xlsx(S6_sheets, s6_path)
+```
+
+# 17. Table S7, pathway metadata
+
+```{r table_s07_pathway_metadata}
+S7_sheets <- list()
+
+## ---- Sheet 1: full pathway metadata ----
+S7_sheets[["Pathway_Metadata"]] <- pathway_metadata
+
+## ---- Sheet 2: theme summary with database breakdown ----
+theme_summary <- pathway_metadata %>%
+  dplyr::group_by(Master_Theme) %>%
+  dplyr::summarise(
+    N_pathways    = dplyr::n(),
+    HD_Relevant   = dplyr::first(as.character(HD_Relevant)),
+    N_KEGG        = sum(Database == "KEGG", na.rm = TRUE),
+    N_GO_BP       = sum(Database == "GO_BP", na.rm = TRUE),
+    N_GO_CC       = sum(Database == "GO_CC", na.rm = TRUE),
+    N_Reactome    = sum(Database == "Reactome", na.rm = TRUE),
+    N_Hallmark    = sum(Database == "Hallmark", na.rm = TRUE),
+    N_WikiPathways = sum(Database == "WikiPathways", na.rm = TRUE),
+    N_MitoCarta   = sum(Database == "MitoCarta", na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  dplyr::arrange(dplyr::desc(N_pathways))
+S7_sheets[["Theme_Summary"]] <- theme_summary
+
+## ---- Sheet 3: classification statistics ----
+total_pw       <- nrow(pathway_metadata)
+n_classified   <- sum(pathway_metadata$Master_Theme != "Other", na.rm = TRUE)
+n_other        <- sum(pathway_metadata$Master_Theme == "Other", na.rm = TRUE)
+n_hd_relevant  <- sum(pathway_metadata$HD_Relevant == TRUE, na.rm = TRUE)
+n_themes_named <- length(setdiff(unique(pathway_metadata$Master_Theme), "Other"))
+n_hd_themes    <- sum(theme_summary$HD_Relevant == "TRUE")
+
+methods_stats <- data.frame(
+  Metric = c(
+    "Total pathways across all databases",
+    "Named themes (excluding Other)",
+    "HD-relevant themes",
+    "Pathways classified into named themes",
+    "Pathways classified into named themes (%)",
+    "Pathways assigned to Other",
+    "Pathways assigned to Other (%)",
+    "Pathways in HD-relevant themes",
+    "Pathways in HD-relevant themes (%)"
+  ),
+  Value = c(
+    total_pw,
+    n_themes_named,
+    n_hd_themes,
+    n_classified,
+    sprintf("%.1f", 100 * n_classified / total_pw),
+    n_other,
+    sprintf("%.1f", 100 * n_other / total_pw),
+    n_hd_relevant,
+    sprintf("%.1f", 100 * n_hd_relevant / total_pw)
+  ),
+  stringsAsFactors = FALSE
+)
+S7_sheets[["Classification_Statistics"]] <- methods_stats
+
+## ---- Sheet 4: database-level summary ----
+db_summary <- pathway_metadata %>%
+  dplyr::group_by(Database) %>%
+  dplyr::summarise(
+    N_total      = dplyr::n(),
+    N_classified = sum(Master_Theme != "Other", na.rm = TRUE),
+    N_other      = sum(Master_Theme == "Other", na.rm = TRUE),
+    Pct_classified = sprintf("%.1f", 100 * sum(Master_Theme != "Other") / dplyr::n()),
+    N_themes_used  = length(unique(Master_Theme[Master_Theme != "Other"])),
+    .groups = "drop"
+  ) %>%
+  dplyr::arrange(dplyr::desc(N_total))
+S7_sheets[["Database_Summary"]] <- db_summary
+
+message(sprintf("Table S7: %d pathways, %d themes, %d databases", total_pw, nrow(theme_summary), nrow(db_summary)))
+print(methods_stats, row.names = FALSE)
+
+s7_path <- file.path(SUPP_OUTPUT, paste0("TableS7_pathway_metadata_", script_name, ".xlsx"))
+write_styled_xlsx(S7_sheets, s7_path)
+```
+
+# 18. Table S8, cell-type marker gene sets
+
+```{r table_s08_marker_genesets}
+S8_sheets <- list()
+
+## ---- Sheet 1: set-level metadata ----
+## n_genes is taken from the shipped sets themselves. The metadata column of the
+## same name was not updated when the base-set corrections were applied and was
+## stale for 20 sets (README section 4.5, decision of 2026-11-25).
+set_sizes <- lengths(marker_genesets)
+S8_sheets[["Set_Overview"]] <- marker_geneset_metadata %>%
+  dplyr::mutate(n_genes = unname(set_sizes[set_name])) %>%
+  dplyr::arrange(category, tier, set_name)
+if (anyNA(S8_sheets[["Set_Overview"]]$n_genes)) {
+  stop("Table S8: metadata names a set that is not in the gene-set list: ",
+       paste(S8_sheets[["Set_Overview"]]$set_name[is.na(S8_sheets[["Set_Overview"]]$n_genes)], collapse = ", "))
+}
+
+## ---- Sheet 2: gene-level table with set membership ----
+marker_long <- data.frame(
+  set_name = character(), gene_symbol = character(),
+  stringsAsFactors = FALSE
+)
+for (nm in names(marker_genesets)) {
+  genes <- marker_genesets[[nm]]
+  if (length(genes) > 0) {
+    marker_long <- rbind(marker_long, data.frame(
+      set_name = nm, gene_symbol = genes, stringsAsFactors = FALSE
+    ))
+  }
+}
+
+marker_long <- marker_long %>%
+  dplyr::left_join(
+    marker_geneset_metadata %>% dplyr::select(set_name, category, tier),
+    by = "set_name"
+  )
+
+## The gene summary adds the number of source tables, the cell types and the omics
+## detection per gene. These are its columns, in its column order.
+summary_cols <- c("gene_symbol", "n_source_tables", "cell_types_all",
+                  "detected_rnaseq", "detected_proteomics",
+                  "max_baseMean", "max_protein_abundance")
+missing_cols <- setdiff(summary_cols, names(markers_gene_summary))
+if (length(missing_cols) > 0) {
+  stop("Table S8: markers_gene_summary is missing column(s) ", paste(missing_cols, collapse = ", "))
+}
+marker_long <- marker_long %>%
+  dplyr::left_join(
+    markers_gene_summary %>% dplyr::select(dplyr::all_of(summary_cols)),
+    by = "gene_symbol"
+  ) %>%
+  dplyr::arrange(category, set_name, gene_symbol)
+
+S8_sheets[["Marker_Genes_Long"]] <- marker_long
+
+## ---- Sheet 3: standard tier only, the tier the manuscript uses ----
+standard_long <- marker_long %>%
+  dplyr::filter(tier == "standard") %>%
+  dplyr::arrange(category, set_name, gene_symbol)
+S8_sheets[["Standard_Tier_Used"]] <- standard_long
+
+## ---- Sheets 4 and 5: immune set provenance ----
+## The gene summary covers the genes of the original marker compilation. The eight
+## curated immune sets (DAM, MHC-II, IFN, complement, TLR/NF-kB, cytokine, chemokine,
+## T cell) are added by add_immune_marker_sets.R and are documented by two tables that
+## script builds. Immune_Set_Sources is one row per set per reference.
+## Immune_Gene_Provenance is one row per gene with a provenance level, from primary
+## (checked against the defining paper) to unverified (inherits the set-level source
+## without a per-gene record). Unverified rows must stay visible.
+immune_src_file <- file.path(BASE_DIR, "scripts_public", "03_markers", "add_immune_marker_sets.R")
+if (!file.exists(immune_src_file)) {
+  stop("Required script not found: ", immune_src_file,
+       ". Table S8 takes its immune provenance sheets from it.")
+}
+source(immune_src_file, local = TRUE)
+
+S8_sheets[["Immune_Set_Sources"]] <- immune_set_reference_table()
+prov <- immune_marker_source_table()
+## The factor lists the three levels the sheet was first built with. The other
+## provenance levels (attributed, database, canonical) sort after them within each set.
+S8_sheets[["Immune_Gene_Provenance"]] <- prov %>%
+  dplyr::arrange(set_name, factor(provenance,
+                                  levels = c("primary", "secondary", "unverified")),
+                 gene_symbol)
+
+message(sprintf("Table S8: %d sets, %d gene rows, %d standard-tier rows (%d sets), %d immune set/reference rows, %d immune genes (%d primary, %d secondary, %d unverified)",
+                nrow(marker_geneset_metadata), nrow(marker_long),
+                nrow(standard_long), length(unique(standard_long$set_name)),
+                nrow(S8_sheets[["Immune_Set_Sources"]]), nrow(prov),
+                sum(prov$provenance == "primary"), sum(prov$provenance == "secondary"),
+                sum(prov$provenance == "unverified")))
+if (any(prov$provenance == "unverified")) {
+  message("Unverified immune marker provenance per set")
+  print(prov %>%
+          dplyr::filter(provenance == "unverified") %>%
+          dplyr::count(set_name, name = "n_unverified") %>%
+          dplyr::arrange(dplyr::desc(n_unverified)) %>%
+          as.data.frame(), row.names = FALSE)
+}
+
+## ---- Sheet 6: classification statistics ----
+n_total_sets   <- nrow(marker_geneset_metadata)
+n_celltype     <- sum(marker_geneset_metadata$category != "Pathway")
+n_pathway      <- sum(marker_geneset_metadata$category == "Pathway")
+n_standard     <- sum(marker_geneset_metadata$tier == "standard")
+n_unique_genes <- length(unique(marker_long$gene_symbol))
+n_unique_base  <- length(unique(stringr::str_remove(
+  marker_geneset_metadata$set_name, "_(core|standard|extended)$")))
+
+methods_stats <- data.frame(
+  Metric = c(
+    "Total gene sets (all tiers)",
+    "Cell-type gene sets",
+    "Pathway gene sets",
+    "Unique base markers (before tiering)",
+    "Sets in standard tier (used in manuscript)",
+    "Unique genes across all sets",
+    "Scoring components",
+    "Core threshold (composite score >=)",
+    "Standard threshold (composite score >=)",
+    "Extended threshold (composite score >=)"
+  ),
+  Value = c(
+    n_total_sets, n_celltype, n_pathway,
+    n_unique_base, n_standard, n_unique_genes,
+    "citation + specificity + confidence + expression + detection",
+    "10", "8", "6"
+  ),
+  stringsAsFactors = FALSE
+)
+S8_sheets[["Classification_Statistics"]] <- methods_stats
+
+s8_path <- file.path(SUPP_OUTPUT, paste0("TableS8_marker_genesets_", script_name, ".xlsx"))
+write_styled_xlsx(S8_sheets, s8_path)
+```
+
+# 19. Table S9, splicing events (rMATS)
+
+```{r table_s09_splicing_rmats}
+S9_sheets <- list()
+
+## ---- Sheet 1: event counts by type and comparison ----
+S9_sheets[["Event_Summary"]] <- rmats_summary
+
+## ---- Sheet 2: every significant event ----
+## rMATS gives IncLevelDifference as IncLevel1 minus IncLevel2, and every run here is
+## wt_vs_tg or young_vs_old, so group 1 is WT or the 4-year group. A positive value,
+## and therefore "Up", means higher inclusion in GROUP 1, which is reduced inclusion in
+## TgHD or at 8 years. Nothing in the pipeline negates the sign. This sheet is the
+## only place a reader meets the raw label, so the column says which group it refers
+## to.
+if (!"direction" %in% tolower(names(sig_events_excel))) {
+  stop("Table S9: the significant events table has no direction column. Columns: ",
+       paste(names(sig_events_excel), collapse = ", "))
+}
+names(sig_events_excel)[tolower(names(sig_events_excel)) == "direction"] <- "higher_in_group1"
+S9_sheets[["Significant_Events"]] <- sig_events_excel
+
+## ---- Sheet 3: comparison by splice type ----
+## The names are lower-cased only for this cross-tabulation, the sheet above keeps the
+## source spelling. The event-type column is named splice_type or eventtype in the
+## export, both are accepted, neither is a stop.
+sig_lower <- sig_events_excel
+names(sig_lower) <- tolower(names(sig_lower))
+if (!"comparison" %in% names(sig_lower)) {
+  stop("Table S9: the significant events table has no comparison column")
+}
+splice_col <- intersect(c("splice_type", "eventtype"), names(sig_lower))
+if (length(splice_col) == 0) {
+  stop("Table S9: the significant events table has neither a splice_type nor an eventtype column")
+}
+cross_tab <- sig_lower %>%
+  dplyr::count(!!sym("comparison"), !!sym(splice_col[1])) %>%
+  tidyr::pivot_wider(names_from = !!sym(splice_col[1]),
+                     values_from = n, values_fill = 0)
+S9_sheets[["Cross_Tabulation"]] <- cross_tab
+
+## ---- Further sheets: the data.frame elements of the rMATS results object ----
+## An element with 500,000 rows or more stays out of the workbook (Excel holds about
+## one million rows and the file would be unusable). Which elements go in and which
+## stay out is printed, so nothing is dropped unseen.
+if (is.list(all_rmats_results) && !is.data.frame(all_rmats_results)) {
+  for (sub_nm in names(all_rmats_results)) {
+    elem <- all_rmats_results[[sub_nm]]
+    if (!is.data.frame(elem)) {
+      message("Table S9: element ", sub_nm, " is a ", class(elem)[1], ", not exported")
+    } else if (nrow(elem) == 0) {
+      message("Table S9: element ", sub_nm, " has no rows, not exported")
+    } else if (nrow(elem) >= 500000) {
+      message("Table S9: element ", sub_nm, " has ", nrow(elem), " rows, too large for a sheet, not exported")
+    } else {
+      safe_nm <- substr(gsub("[^A-Za-z0-9_]", "_", sub_nm), 1, 28)
+      S9_sheets[[safe_nm]] <- elem
+      message("Table S9: element ", sub_nm, " exported as sheet ", safe_nm, " (", nrow(elem), " rows)")
+    }
+  }
+} else {
+  message("Table S9: all_rmats_results is a single data.frame, no element sheets added")
+}
+
+message(sprintf("Table S9: %d summary rows, %d significant events, %d sheets",
+                nrow(rmats_summary), nrow(sig_events_excel), length(S9_sheets)))
+
+s9_path <- file.path(SUPP_OUTPUT, paste0("TableS9_splicing_rMATS_", script_name, ".xlsx"))
+write_styled_xlsx(S9_sheets, s9_path)
+```
+
+# 20. Table S10, positional RBP motif enrichment
+
+```{r table_s10_rbp_positional_motif}
+## Built from the positional RNA map bundle. The sheets are copied through unchanged,
+## the bundle is the authority. The Overview sheet states the method in the reader's
+## terms.
+S10_sheets <- list()
+
+S10_sheets[["Overview"]] <- data.frame(
+  Field = c("Analysis", "Question", "Windows", "Databases", "Background",
+            "Deduplication", "Exon groups", "Motif selection", "Significance",
+            "Exonic positions", "Related figure", "Supersedes"),
+  Value = c(
+    "Positional RNA-binding-protein motif enrichment around differentially spliced exons",
+    "Is a motif enriched at a particular POSITION relative to the splice site, rather than anywhere in the flanking sequence",
+    "Four per event, one at each splice site of a skipped-exon event. Each is 50 nt of exon and 250 nt of the adjacent intron, cut into six non-overlapping 50 nt test positions.",
+    "ATtRACT (human) and CisBP-RNA (Sus scrofa)",
+    "Unchanged alternatively spliced exons, 3,361 to 3,580 per window position",
+    "Per window position, so an exon is counted once per position",
+    "609 exons losing inclusion and 444 gaining. NOTE these are GROUP sizes. After per-window deduplication, 508 to 542 and 365 to 400 respectively are tested at any one position. Do not report the group size as the number tested.",
+    "ATtRACT: one matrix per protein. Candidates are ranked by experiment type (RNAcompete, then SELEX, then immunoprecipitation or cross-linking, then EMSA or affinity), then by motif length, then by how many of that protein's distinct matrices read the same consensus, then by how many database entries point at the matrix. The matrix identifier decides the last ties. A selection is then overridden where at least three distinct matrices of that protein read a different consensus and outnumber the selected one at least threefold, unless that consensus is low complexity and the selected one is not; this moved 12 of 159 selections, including RBFOX1 onto UGCAUG. Numerically identical matrices are merged, leaving 146 matrices for 159 proteins. CisBP-RNA: no selection rule is applied, because no Sus scrofa protein carries more than one motif. Full rules in scripts_public/07_rna_map/rna_map.R under MOTIF SELECTION, IN PLAIN LANGUAGE.",
+    "Fisher exact test per position, Benjamini-Hochberg adjusted within each comparison and each database, reported at adjusted p below 0.05. A position where fewer than ten events carry the motif is not tested.",
+    "Not tested. The exonic arm of each window is a fixed 50 nt and extends past a shorter exon into the flanking intron, and exons losing inclusion are shorter than comparison exons (37% under 50 nt against 12%), so those positions carry intronic sequence unevenly between the groups. The four exonic positions are therefore excluded and the 20 intronic positions are tested, which removes the confound without discarding any exon. The intronic arm is likewise a fixed 250 nt, so a window reaches into the neighbouring exon where a flanking intron is shorter; this applies to 15% of analysed events at 8 years and to 0.06% at the position nearest the splice site, and flanking intron length does not differ between the groups (Wilcoxon P = 0.094).",
+    "Main figure, the RNA map of the RBFOX motif at single-nucleotide resolution. Supplementary figure, the overview grid of every protein drawn.",
+    "The merged-window analysis of February 2026, which tested whole flanking regions rather than individual positions."),
+  stringsAsFactors = FALSE)
+
+for (el in c("tests", "summary", "families")) {
+  nm <- c(tests = "Tests", summary = "Summary", families = "Families")[[el]]
+  S10_sheets[[nm]] <- as.data.frame(rna_map[[el]])
+}
+
+message(sprintf("Table S10: Tests %d, Summary %d, Families %d rows",
+                nrow(S10_sheets[["Tests"]]), nrow(S10_sheets[["Summary"]]),
+                nrow(S10_sheets[["Families"]])))
+
+s10_path <- file.path(SUPP_OUTPUT, paste0("TableS10_RBP_positional_motif_", script_name, ".xlsx"))
+write_styled_xlsx(S10_sheets, s10_path)
+```
+
+# 21. Table S11, validation correlations
+
+```{r table_s11_validation}
+## Sheets, in workbook order.
+##   READ_ME_data_version       which objects the numbers come from
+##   Validation_Summary         every validation metric in one table
+##   qPCR_8yo_vs_RNAseq         qPCR vs RNA-seq, 8 years, same animals
+##   qPCR_7yo_vs_RNAseq         qPCR vs RNA-seq, 7 years, independent cohort
+##   RNA_Prot_GeneLevel_FC      RNA vs protein log2 fold change per gene
+##   RNA_Prot_SampleLevel       RNA vs protein correlation per animal
+##   RNA_Prot_Pathway_NES       pathway NES, significant in both data sets, human sets
+##   NES_Correlation_Summary    Pearson r per database for the sheet above
+##   RNA_Prot_Pathway_NES_all   every pathway tested in both data sets, with flags
+##   NES_All_Tested_Summary     r and sign concordance of the all-tested set by subset
+S11_sheets <- list()
+
+S11_sheets[["qPCR_8yo_vs_RNAseq"]]     <- qpcr_validation
+S11_sheets[["qPCR_7yo_vs_RNAseq"]]     <- qpcr_7yo_validation
+S11_sheets[["RNA_Prot_GeneLevel_FC"]]  <- rna_prot_genelevel
+S11_sheets[["RNA_Prot_SampleLevel"]]   <- rna_prot_samplelevel
+S11_sheets[["RNA_Prot_Pathway_NES"]]   <- rna_prot_pathway_nes
+S11_sheets[["NES_Correlation_Summary"]] <- nes_corr_summary
+S11_sheets[["RNA_Prot_Pathway_NES_all"]] <- rna_prot_pathway_nes_all
+S11_sheets[["NES_All_Tested_Summary"]]   <- nes_all_tested_summary
+
+## ---- Validation summary, one row per metric ----
+stopifnot(all(c("qpcr_log2FC", "rnaseq_log2FC") %in% names(qpcr_validation)))
+stopifnot(all(c("qpcr_7yo_log2FC", "rnaseq_log2FC") %in% names(qpcr_7yo_validation)))
+stopifnot(all(c("rna_log2FC", "prot_logFC") %in% names(rna_prot_genelevel)))
+stopifnot("pearson_r" %in% names(rna_prot_samplelevel))
+
+r_8yo <- cor(qpcr_validation$qpcr_log2FC, qpcr_validation$rnaseq_log2FC,
+             use = "complete.obs")
+r_7yo <- cor(qpcr_7yo_validation$qpcr_7yo_log2FC, qpcr_7yo_validation$rnaseq_log2FC,
+             use = "complete.obs")
+r_gene <- cor(rna_prot_genelevel$rna_log2FC, rna_prot_genelevel$prot_logFC,
+              use = "complete.obs")
+mean_r <- mean(rna_prot_samplelevel$pearson_r, na.rm = TRUE)
+
+validation_summary <- rbind(
+  data.frame(
+    Validation_Level = "qPCR vs RNA-seq (8yo)",
+    Metric = c("Pearson r", "N genes"),
+    Value = c(sprintf("%.3f", r_8yo), as.character(nrow(qpcr_validation))),
+    stringsAsFactors = FALSE
+  ),
+  data.frame(
+    Validation_Level = "qPCR vs RNA-seq (7yo)",
+    Metric = c("Pearson r", "N genes"),
+    Value = c(sprintf("%.3f", r_7yo), as.character(nrow(qpcr_7yo_validation))),
+    stringsAsFactors = FALSE
+  ),
+  data.frame(
+    Validation_Level = "RNA vs Protein (gene-level FC)",
+    Metric = c("Pearson r", "N genes"),
+    Value = c(sprintf("%.3f", r_gene), as.character(nrow(rna_prot_genelevel))),
+    stringsAsFactors = FALSE
+  ),
+  data.frame(
+    Validation_Level = "RNA vs Protein (sample-level)",
+    Metric = c("Mean Pearson r", "N animals"),
+    Value = c(sprintf("%.3f", mean_r), as.character(nrow(rna_prot_samplelevel))),
+    stringsAsFactors = FALSE
+  )
+)
+
+for (i in seq_len(nrow(nes_corr_summary))) {
+  validation_summary <- rbind(validation_summary, data.frame(
+    Validation_Level = paste0("RNA vs Protein NES (", nes_corr_summary$database[i], ")"),
+    Metric = c("Pearson r", "N pathways"),
+    Value = c(sprintf("%.3f", nes_corr_summary$pearson_r[i]),
+              as.character(nes_corr_summary$n_pathways[i])),
+    stringsAsFactors = FALSE
+  ))
+}
+
+## All tested pathways, and the sign concordance of the significant set
+.s_all  <- nes_all_tested_summary[nes_all_tested_summary$set == "all pathways tested in both datasets", ]
+.s_both <- nes_all_tested_summary[nes_all_tested_summary$set == "significant in both datasets (FDR < 0.05)", ]
+if (nrow(.s_all) != 1 || nrow(.s_both) != 1) {
+  stop("Table S11: summary rows not found by name in NES_All_Tested_Summary. Sets present: ",
+       paste(nes_all_tested_summary$set, collapse = "; "))
+}
+validation_summary <- rbind(validation_summary, data.frame(
+  Validation_Level = c(rep("RNA vs Protein NES (all pathways tested in both)", 3),
+                       rep("RNA vs Protein NES (significant in both)", 3)),
+  Metric = c("Pearson r", "Spearman rho", "N pathways",
+             "N pathways", "N same direction", "Percent same direction"),
+  Value = c(sprintf("%.3f", .s_all$pearson_r), sprintf("%.3f", .s_all$spearman_rho),
+            as.character(.s_all$n_pathways),
+            as.character(.s_both$n_pathways), as.character(.s_both$n_same_sign),
+            sprintf("%.1f", .s_both$pct_same_sign)),
+  stringsAsFactors = FALSE
+))
+
+S11_sheets <- c(list(Validation_Summary = validation_summary), S11_sheets)
+
+## ---- Data version note, first sheet ----
+s11_version_note <- data.frame(
+  Field = c("Data version", "qPCR vs RNA-seq", "RNA-protein correlations", "Pathway NES sheet", "All-tested pathway sheets"),
+  Value = c("v21 proteomics (Spectronaut 21) throughout (the 2026-07-30 run of 260417_validation_correlations.Rmd read GSEA_master_results.rds of 2026-07-20, the only master in that folder)",
+            "current (RNA cached, unchanged under SN21)",
+            "recomputed 2026-07-30 on the v21 objects",
+            "human ortholog databases only (kegg_human, go_human, reactome), pig sets excluded 2026-10-05",
+            "RNA_Prot_Pathway_NES_all and NES_All_Tested_Summary added 2026-11-12 from GSEA_master_results_ALL.rds (every pathway tested in both datasets, human ortholog sets); the 337 significant-in-both sheet is kept for reference"),
+  stringsAsFactors = FALSE
+)
+S11_sheets <- c(list(READ_ME_data_version = s11_version_note), S11_sheets)
+
+message("Table S11 validation summary")
+print(validation_summary, row.names = FALSE)
+
+s11_path <- file.path(SUPP_OUTPUT, paste0("TableS11_validation_correlations_", script_name, ".xlsx"))
+write_styled_xlsx(S11_sheets, s11_path)
+```
+
+# 22. Table S12, gene annotations with provenance
+
+```{r table_s12_gene_annotations}
+S12_sheets <- list()
+
+## ---- Sheet 1: full annotation table ----
+## The confidence follows the annotation source. A manually curated gene carries the
+## grade recorded for it in the curation table (manual_confidence: High, Medium-High
+## or Medium) with the Curated tag, so the curated genes are not all graded alike.
+stopifnot("manual_confidence" %in% names(gene_annotations))
+n_curated_na <- sum(gene_annotations$annotation_source == "Manual curation" &
+                      is.na(gene_annotations$manual_confidence))
+if (n_curated_na > 0) {
+  stop("Table S12: ", n_curated_na, " manually curated genes have no manual_confidence")
+}
+
+annot_export <- gene_annotations %>%
+  dplyr::mutate(
+    confidence = dplyr::case_when(
+      annotation_source == "Manual curation"      ~ paste0(manual_confidence, " (Curated)"),
+      annotation_source == "Native pig"            ~ "Very High",
+      annotation_source == "BioMart 1:1"           ~ "High",
+      annotation_source %in% c("HGNC", "BioMart 1:many") ~ "Medium-High",
+      annotation_source %in% c("Human ortholog (desc)",
+                                "BioMart many:many") ~ "Medium",
+      annotation_source == "From description"      ~ "Low-Medium",
+      TRUE                                         ~ "None"
+    )
+  ) %>%
+  dplyr::select(
+    ensembl_gene_id,
+    gene_symbol,
+    gene_symbol_with_suffix,
+    annotation_source,
+    confidence,
+    dplyr::any_of(c("external_gene_name", "hgnc_symbol",
+                     "description", "gene_biotype", "chromosome_name"))
+  ) %>%
+  dplyr::arrange(annotation_source, gene_symbol)
+S12_sheets[["Gene_Annotations"]] <- annot_export
+
+## ---- Sheet 2: annotation source summary ----
+source_summary <- annot_export %>%
+  dplyr::count(annotation_source, confidence, name = "n_genes") %>%
+  dplyr::arrange(dplyr::desc(n_genes)) %>%
+  dplyr::mutate(
+    percentage = sprintf("%.1f%%", 100 * n_genes / sum(n_genes))
+  )
+S12_sheets[["Annotation_Summary"]] <- source_summary
+
+## ---- Sheet 3: unannotated genes ----
+unannotated <- annot_export %>%
+  dplyr::filter(gene_symbol == "NA_symbol") %>%
+  dplyr::select(ensembl_gene_id, description, gene_biotype, chromosome_name)
+if (nrow(unannotated) == 0) stop("Table S12: no unannotated genes, the Unannotated_Genes sheet would be empty")
+S12_sheets[["Unannotated_Genes"]] <- unannotated
+
+total     <- nrow(annot_export)
+annotated <- sum(annot_export$gene_symbol != "NA_symbol")
+message(sprintf("Table S12: %d genes, %d annotated (%.1f%%), %d unannotated",
+                total, annotated, 100 * annotated / total, total - annotated))
+print(source_summary, row.names = FALSE)
+
+s12_path <- file.path(SUPP_OUTPUT, paste0("TableS12_gene_annotations_", script_name, ".xlsx"))
+write_styled_xlsx(S12_sheets, s12_path)
+```
+
+# 23. Table S13, ChEA3 transcription factor enrichment
+
+```{r table_s13_chea3}
+## ChEA3 (https://maayanlab.cloud/chea3/) ranks transcription factors whose targets are
+## enriched among an input gene list. It was run separately on the UP and the DOWN
+## DEGs of the 8-year TgHD vs WT comparison. The integrated mean rank across its six
+## libraries is the primary score (lower is stronger). The two exports are external
+## inputs in EXTERNAL_DIR (see the README).
+chea3_files <- c(
+  "DOWN_DEGs" = "ChEA3_DOWN_DEGs_tgvswt8y_Integrated_meanRank.tsv",
+  "UP_DEGs"   = "ChEA3_UP_DEGs_tgvswt8y_Integrated_meanRank.tsv"
+)
+
+S13_sheets <- list()
+
+for (direction in names(chea3_files)) {
+  df <- read_required(file.path(EXTERNAL_DIR, chea3_files[[direction]]),
+                      producer = "the ChEA3 web tool (external input, see README)",
+                      reader = read.delim, stringsAsFactors = FALSE, quote = "\"")
+
+  ## fields may be quoted in the export
+  df$Rank  <- as.integer(gsub('"', '', df$Rank))
+  df$Score <- as.numeric(gsub('"', '', df$Score))
+  df$TF    <- gsub('"', '', df$TF)
+
+  ## top 20 for the sheet
+  df_top20 <- df %>%
+    dplyr::filter(Rank <= 20) %>%
+    dplyr::arrange(Rank) %>%
+    dplyr::mutate(
+      DEG_Direction = direction,
+      N_Overlapping_Genes = sapply(strsplit(Overlapping_Genes, ","), length)
+    ) %>%
+    dplyr::select(DEG_Direction, Rank, TF, Score, Library,
+                  N_Overlapping_Genes, Overlapping_Genes)
+
+  S13_sheets[[direction]] <- df_top20
+
+  message(sprintf("Table S13 %s: %d TFs ranked, top 20 exported, top 5: %s",
+                  direction, nrow(df),
+                  paste(df_top20$TF[1:min(5, nrow(df_top20))], collapse = ", ")))
+}
+
+## Legend sheet
+meta_df <- data.frame(
+  Field = c("DEG_Direction", "Rank", "TF", "Score", "Library",
+            "N_Overlapping_Genes", "Overlapping_Genes",
+            "", "Source", "Comparison", "Method"),
+  Description = c(
+    "Direction of DEGs used as input (UP_DEGs or DOWN_DEGs)",
+    "Integrated mean rank across all 6 ChEA3 libraries (1 = best)",
+    "Transcription factor gene symbol",
+    "Integrated mean rank score (lower = stronger enrichment)",
+    "Individual library ranks (library name, rank within that library)",
+    "Number of overlapping genes between TF targets and input DEG list",
+    "Comma-separated list of overlapping gene symbols",
+    "",
+    "ChEA3 (https://maayanlab.cloud/chea3/), Keenan et al. 2019 Nucleic Acids Res",
+    "8yo TgHD vs WT (DESeq2, FDR < 0.05)",
+    "Integrated mean rank across: ARCHS4 Coexpression, GTEx Coexpression, ENCODE ChIP-seq, ReMap ChIP-seq, Literature ChIP-seq, Enrichr Queries"
+  ),
+  stringsAsFactors = FALSE
+)
+
+S13_sheets <- c(list(Legend = meta_df), S13_sheets)
+
+s13_path <- file.path(SUPP_OUTPUT, paste0("TableS13_ChEA3_TF_enrichment_", script_name, ".xlsx"))
+write_styled_xlsx(S13_sheets, s13_path)
+```
+
+# 24. Table S15, leading-edge gene overlap between KEGG pathways
+
+```{r table_s15_leading_edge_overlap}
+## The Results explain that the KEGG neurodegenerative disease pathways and the cardiac
+## pathways come up together because they share member genes, not because of anything
+## cardiac in the putamen. This table is the check behind that claim.
+##
+## For each pathway the leading edge is the union of the core_enrichment genes across
+## the four core data sets, so a gene counts if it drove the enrichment in any of them.
+## Overlap between two pathways is reported three ways.
+##   n shared          raw count of shared leading-edge genes
+##   % of its own LE   shared / size of the pathway's own leading edge
+##   combined coeff    mean of the Jaccard and overlap coefficients, the statistic the
+##                     redundancy reduction of the figure panels uses (Merico et al.
+##                     2010), so the two are comparable
+S15_sheets <- list()
+
+## Pathways to report. Edit here if the Results name different ones.
+le_pathways <- c(
+  "Oxidative phosphorylation",
+  "Huntington disease", "Parkinson disease", "Prion disease", "Alzheimer disease",
+  "Pathways of neurodegeneration - multiple diseases",
+  "Diabetic cardiomyopathy", "Cardiac muscle contraction",
+  "Hypertrophic cardiomyopathy", "Dilated cardiomyopathy",
+  "Viral myocarditis", "Citrate cycle (TCA cycle)"
+)
+le_reference <- "Oxidative phosphorylation"
+
+## The four core data sets, as (data set, comparison) slots of the KEGG human GSEA.
+le_slots <- list(
+  rnaseq_4yo       = c("rnaseq",       "4yo"),
+  prot_agenorm_4yo = c("prot_agenorm", "4yo"),
+  rnaseq_8yo       = c("rnaseq",       "8yo"),
+  prot_agenorm_old = c("prot_agenorm", "old")
+)
+
+## The leading edge of a pathway is taken from the data sets in which it was enriched
+## at this cutoff (pvalue and p.adjust at or below it), the rows the significant-only
+## GSEA master holds. Set to 1 to union the core_enrichment of every tested pathway.
+LE_SIG_CUTOFF <- 0.05
+
+le_src <- dplyr::bind_rows(lapply(names(le_slots), function(nm) {
+  ds <- le_slots[[nm]][1]
+  cp <- le_slots[[nm]][2]
+  res <- gsea_master_ALL$kegg_human[[ds]][[cp]]
+  if (!methods::is(res, "gseaResult")) {
+    stop("Table S15: GSEA_master_results_ALL.rds has no kegg_human gseaResult for ", ds, "/", cp)
+  }
+  df <- as.data.frame(res@result)
+  needed <- c("Description", "pvalue", "p.adjust", "core_enrichment")
+  missing_cols <- setdiff(needed, names(df))
+  if (length(missing_cols) > 0) {
+    stop("Table S15: kegg_human ", ds, "/", cp, " is missing column(s) ", paste(missing_cols, collapse = ", "))
+  }
+  df %>%
+    dplyr::filter(!is.na(pvalue), pvalue <= LE_SIG_CUTOFF,
+                  !is.na(p.adjust), p.adjust <= LE_SIG_CUTOFF) %>%
+    dplyr::transmute(Pathway_Name = Description,
+                     Dataset_Comparison = nm,
+                     core_enrichment = core_enrichment)
+}))
+if (nrow(le_src) == 0) stop("Table S15: no KEGG human pathway passes the cutoff in the four core data sets")
+
+absent <- setdiff(le_pathways, unique(le_src$Pathway_Name))
+if (length(absent) > 0) {
+  warning(sprintf("Table S15: pathway(s) not enriched in any core data set, dropped from the table: %s",
+                  paste(absent, collapse = "; ")))
+}
+
+## ---- Leading edge per pathway, union over the four data sets ----
+leading_edge <- lapply(le_pathways, function(pw) {
+  ce <- le_src$core_enrichment[le_src$Pathway_Name == pw]
+  ce <- ce[!is.na(ce) & nzchar(ce)]
+  if (length(ce) == 0) {
+    warning(sprintf("Table S15: '%s' has no core_enrichment in any data set, skipped", pw))
+    return(NULL)
+  }
+  unique(unlist(strsplit(ce, "/", fixed = TRUE)))
+})
+names(leading_edge) <- le_pathways
+leading_edge <- leading_edge[!vapply(leading_edge, is.null, logical(1))]
+
+## ---- Overlap statistics ----
+## combined coefficient = mean(Jaccard, overlap), Merico et al. 2010.
+combined_coef <- function(a, b) {
+  if (length(a) == 0 || length(b) == 0) return(NA_real_)
+  inter <- length(intersect(a, b))
+  jac   <- inter / length(union(a, b))
+  ovl   <- inter / min(length(a), length(b))
+  (jac + ovl) / 2
+}
+
+ref <- leading_edge[[le_reference]]
+if (is.null(ref)) stop("Table S15: the reference pathway has no leading edge")
+
+le_n      <- vapply(leading_edge, length, integer(1))
+le_shared <- vapply(leading_edge, function(x) length(intersect(x, ref)), integer(1))
+
+S15_sheets[["Overlap_vs_OXPHOS"]] <- tibble::tibble(
+  Pathway            = names(leading_edge),
+  Leading_edge_genes = le_n,
+  Shared_with_ref    = le_shared,
+  Percent_of_own_LE  = round(100 * le_shared / le_n, 1),
+  Combined_coef      = round(vapply(leading_edge, combined_coef, numeric(1), b = ref), 3)
+) %>%
+  dplyr::arrange(dplyr::desc(Combined_coef))
+
+## ---- Full pairwise matrix ----
+nm  <- names(leading_edge)
+mat <- outer(seq_along(nm), seq_along(nm),
+             Vectorize(function(i, j) {
+               if (i == j) 1 else round(combined_coef(leading_edge[[i]], leading_edge[[j]]), 3)
+             }))
+dimnames(mat) <- list(nm, nm)
+S15_sheets[["Pairwise_combined_coef"]] <-
+  tibble::as_tibble(as.data.frame(mat), rownames = "Pathway")
+
+## ---- Raw leading-edge gene lists, so the numbers are checkable ----
+S15_sheets[["Leading_edge_genes"]] <- tibble::tibble(
+  Pathway            = names(leading_edge),
+  N_genes            = le_n,
+  Leading_edge_genes = vapply(leading_edge, function(x) paste(sort(x), collapse = "/"), character(1))
+)
+
+## ---- Legend ----
+S15_sheets[["Legend"]] <- tibble::tibble(
+  Field = c("Leading edge", "Data sets", "Shared_with_ref", "Percent_of_own_LE",
+            "Combined_coef", "Gene identifiers", "Source"),
+  Meaning = c(
+    "Union of the GSEA core_enrichment genes across the four core data sets",
+    paste(names(le_slots), collapse = ", "),
+    paste0("Number of leading-edge genes also in the leading edge of ", le_reference),
+    "Shared genes as a percentage of that pathway's own leading edge",
+    "Mean of the Jaccard and overlap coefficients (Merico et al. 2010), the same statistic used for redundancy reduction in the figure panels",
+    "Entrez gene IDs, because KEGG GSEA was run on ENTREZID",
+    sprintf("GSEA_master_results_ALL.rds, kegg_human, pathways with pvalue and p.adjust <= %s in a data set", LE_SIG_CUTOFF))
+)
+
+message("Table S15 overlap with ", le_reference)
+print(as.data.frame(S15_sheets[["Overlap_vs_OXPHOS"]]), row.names = FALSE)
+
+s15_path <- file.path(SUPP_OUTPUT, paste0("TableS15_leading_edge_overlap_", script_name, ".xlsx"))
+write_styled_xlsx(S15_sheets, s15_path)
+```
+
+# 25. Table S16, over-representation analysis of spliced genes
+
+```{r table_s16_splicing_ora}
+## Results 3.5.2 cites the supplement for the KEGG terms behind the spliced-gene
+## enrichment (lysosome biogenesis, spinocerebellar ataxia, pathways of
+## neurodegeneration). Main panel 7D plots GO:BP only, so the KEGG terms live here.
+## The fig5 ORA workbook is the authority, its sheets are copied through unchanged.
+S16_sheets <- list()
+
+ora_path <- file.path(FIG_DIR, "fig5_splicing_DNArepair", "data",
+                      "splicing_pathway_enrichment_fig5_splicing_DNArepair.xlsx")
+ora_sheet_names <- read_required(ora_path,
+                                 producer = "08_figures/fig5_splicing_DNArepair.Rmd (chunk fig5_splicing_pathway_enrichment)",
+                                 reader = readxl::excel_sheets)
+
+## ---- Sheet 1: overview, so the reader meets the method before the numbers ----
+S16_sheets[["Overview"]] <- data.frame(
+  Field = c(
+    "Analysis",
+    "Input genes",
+    "Tool",
+    "Databases",
+    "Comparisons",
+    "Significance",
+    "Direction",
+    "Related figure",
+    "Related table"),
+  Value = c(
+    "Over-representation analysis (ORA) of genes carrying significant alternative splicing events",
+    "Genes with at least one significant splicing event in the given comparison, mapped to human orthologues (see Gene_Lists sheet for counts)",
+    "clusterProfiler, human annotation (org.Hs.eg.db)",
+    "Gene Ontology biological process (GO:BP) and KEGG",
+    "TgHD vs WT at 4 years, TgHD vs WT at 8 years, and transgenic progression (8 years versus 4 years)",
+    "Benjamini-Hochberg adjusted p value below 0.05",
+    "ORA has no directional score. A term is over-represented among the spliced genes, which says nothing about whether expression went up or down. This is why main figure panel 7D encodes gene count as dot size and adjusted p value as dot colour, the opposite of the GSEA panels elsewhere in the article.",
+    "Figure 7D shows the GO:BP result only. The KEGG terms cited in Results 3.5.2 are in this table.",
+    "Table S9 holds the underlying rMATS splicing events"),
+  stringsAsFactors = FALSE)
+
+## ---- Sheets 2 onwards: the ORA results, copied through unchanged ----
+for (sh in ora_sheet_names) {
+  S16_sheets[[sh]] <- as.data.frame(readxl::read_excel(ora_path, sheet = sh))
+}
+message("Table S16: sheets from ", basename(ora_path), ": ",
+        paste(sprintf("%s (%d rows)", ora_sheet_names,
+                      vapply(ora_sheet_names, function(sh) nrow(S16_sheets[[sh]]), integer(1))),
+              collapse = ", "))
+
+## ---- Check: the three KEGG terms Results 3.5.2 names must be in the table ----
+if (!"KEGG_8yo" %in% ora_sheet_names) stop("Table S16: the ORA workbook has no KEGG_8yo sheet")
+kegg8 <- S16_sheets[["KEGG_8yo"]]
+cited <- c("Lysosome biogenesis", "Spinocerebellar ataxia", "Pathways of neurodegeneration")
+for (term in cited) {
+  hit <- kegg8[grepl(term, kegg8$Description, ignore.case = TRUE), , drop = FALSE]
+  if (nrow(hit) == 0) {
+    stop("Table S16: the KEGG term cited in Results 3.5.2 is not in the table, text and table disagree: ", term)
+  }
+  message(sprintf("Table S16 cited term %s: %s", term,
+                  paste(sprintf("%s (FDR %.3g, n = %s)", hit$Description, hit$p.adjust, hit$Count),
+                        collapse = "; ")))
+}
+
+s16_path <- file.path(SUPP_OUTPUT, paste0("TableS16_splicing_ORA_", script_name, ".xlsx"))
+write_styled_xlsx(S16_sheets, s16_path)
+```
+
+# 26. Table S17, qPCR primer sequences
+
+```{r table_s17_qpcr_primers}
+## Methods cites this table for the RNA expression qPCR panel and for the NDUFA9 and
+## MT-RNR1 nDNA/mtDNA damage and copy number assay (PMID 26530672).
+##
+## The primer audit workbook is the authority. It was built by cross-checking the
+## primer source files against the assay list and the lab order documents. This chunk
+## trims it to the reader-facing table. It drops the one assay never used (G88/GPR88,
+## poor primers across all pairs tested), collapses duplicate cohort rows that share
+## one primer pair (RASD2, DRD1, DRD2, HOMER1, RELN, NRGN, PPP1R1B) into a single row,
+## and keeps the gene symbol, the cohort flags and the two primer sequences. The
+## workbook is an external input in EXTERNAL_DIR (see the README).
+S17_sheets <- list()
+
+primers_path <- file.path(EXTERNAL_DIR, "qPCR_primers_audit_filled.xlsx")
+primers_raw <- read_required(primers_path,
+                             producer = "the primer audit workbook (external input, see README)",
+                             reader = function(p, ...) as.data.frame(readxl::read_excel(p, ...)),
+                             sheet = "primers", skip = 5)
+
+## ---- Drop the assay never used ----
+primers_raw <- primers_raw[!(primers_raw$Assay_name %in% "G88"), ]
+
+## ---- Collapse cohort-duplicate rows: same gene and same primer pair, split across an
+##      8y-named and a 7y-named assay row ----
+key <- paste(primers_raw$Gene_symbol, primers_raw$Forward_primer_5_3,
+             primers_raw$Reverse_primer_5_3, sep = "|")
+primers_raw$Measured_8y_cohort <- ave(primers_raw$Measured_8y_cohort, key,
+  FUN = function(x) if (any(x == "yes", na.rm = TRUE)) "yes" else x[1])
+primers_raw$Measured_7y_cohort <- ave(primers_raw$Measured_7y_cohort, key,
+  FUN = function(x) if (any(x == "yes", na.rm = TRUE)) "yes" else x[1])
+primers_raw <- primers_raw[!duplicated(key), ]
+
+## ---- Reader-facing columns only ----
+keep_cols <- c("Gene_symbol", "Measured_8y_cohort", "Measured_7y_cohort",
+               "Forward_primer_5_3", "Reverse_primer_5_3")
+S17_sheets[["Primer_Sequences"]] <- primers_raw[, keep_cols]
+
+## ---- Every row must have both a forward and a reverse sequence ----
+ps <- S17_sheets[["Primer_Sequences"]]
+incomplete <- ps[is.na(ps$Forward_primer_5_3) | is.na(ps$Reverse_primer_5_3), "Gene_symbol"]
+if (length(incomplete) > 0) {
+  stop("Table S17: rows missing a primer sequence: ", paste(incomplete, collapse = ", "))
+}
+message("Table S17: ", nrow(ps), " primer pairs, all with a forward and a reverse sequence")
+
+s17_path <- file.path(SUPP_OUTPUT, paste0("TableS17_qPCR_primers_", script_name, ".xlsx"))
+write_styled_xlsx(S17_sheets, s17_path)
+```
+
+# 27. Table S14, R package versions
+
+This chunk runs last so that the session information covers every package the
+tables above used.
+
+```{r table_s14_package_versions}
+S14_sheets <- list()
+
+## ---- Sheet 1: key analysis packages ----
+key_packages <- c(
+  "DESeq2", "limma", "clusterProfiler", "fgsea",
+  "ComplexHeatmap", "biomaRt", "org.Ss.eg.db", "org.Hs.eg.db",
+  "AnnotationDbi", "ReactomePA", "msigdbr",
+  "dplyr", "tidyr", "stringr", "ggplot2", "readr", "readxl", "openxlsx",
+  "ggrepel", "patchwork", "scales", "viridis",
+  "universalmotif", "Biostrings",
+  "enrichplot", "DOSE", "pathview"
+)
+
+## A package that is not installed is reported as such, not as an error.
+pkg_versions <- vapply(key_packages, function(pkg) {
+  tryCatch(as.character(packageVersion(pkg)), error = function(e) "not installed")
+}, character(1))
+
+pkg_sources <- vapply(key_packages, function(pkg) {
+  tryCatch({
+    desc <- packageDescription(pkg)
+    if (!is.null(desc$Repository)) desc$Repository
+    else if (!is.null(desc$biocViews)) "Bioconductor"
+    else "CRAN/other"
+  }, error = function(e) "")
+}, character(1))
+
+pkg_info <- data.frame(
+  Package = key_packages,
+  Version = unname(pkg_versions),
+  Source  = unname(pkg_sources),
+  stringsAsFactors = FALSE
+)
+S14_sheets[["Key_Packages"]] <- pkg_info
+message(sprintf("Table S14: %d key packages listed, %d installed",
+                nrow(pkg_info), sum(pkg_info$Version != "not installed")))
+
+## ---- Sheets 2 and 3: session information ----
+si <- sessionInfo()
+
+r_info <- data.frame(
+  Component = c("R version", "Platform", "OS"),
+  Value = c(si$R.version$version.string, si$platform, si$running),
+  stringsAsFactors = FALSE
+)
+
+pkg_rows <- list()
+
+## base packages carry no version in sessionInfo
+if (length(si$basePkgs) > 0) {
+  pkg_rows[["base"]] <- data.frame(
+    Package  = si$basePkgs,
+    Version  = rep("", length(si$basePkgs)),
+    Priority = rep("base", length(si$basePkgs)),
+    stringsAsFactors = FALSE
+  )
+}
+
+if (length(si$otherPkgs) > 0) {
+  pkg_rows[["attached"]] <- data.frame(
+    Package  = vapply(si$otherPkgs, `[[`, character(1), "Package"),
+    Version  = vapply(si$otherPkgs, `[[`, character(1), "Version"),
+    Priority = rep("attached", length(si$otherPkgs)),
+    stringsAsFactors = FALSE
+  )
+}
+
+if (length(si$loadedOnly) > 0) {
+  pkg_rows[["namespace"]] <- data.frame(
+    Package  = vapply(si$loadedOnly, `[[`, character(1), "Package"),
+    Version  = vapply(si$loadedOnly, `[[`, character(1), "Version"),
+    Priority = rep("loaded_namespace", length(si$loadedOnly)),
+    stringsAsFactors = FALSE
+  )
+}
+
+all_pkgs <- do.call(rbind, pkg_rows)
+rownames(all_pkgs) <- NULL
+all_pkgs <- all_pkgs[order(all_pkgs$Priority, all_pkgs$Package), ]
+
+S14_sheets[["R_Environment"]] <- r_info
+S14_sheets[["All_Packages"]] <- all_pkgs
+message("Table S14: ", nrow(all_pkgs), " packages in the session")
+
+s14_path <- file.path(SUPP_OUTPUT, paste0("TableS14_R_package_versions_", script_name, ".xlsx"))
+write_styled_xlsx(S14_sheets, s14_path)
+```

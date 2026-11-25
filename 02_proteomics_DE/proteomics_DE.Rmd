@@ -1,0 +1,615 @@
+---
+title: "Proteomics differential expression, one engine, two runs (normall and age_normalized)"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+---
+
+```{r setup}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE)
+
+## Shared configuration. Finds the project root and defines every folder.
+.config <- c("config.R", "../config.R", "../../config.R", "scripts_public/config.R")
+.config <- .config[file.exists(.config)][1]
+if (is.na(.config)) stop("config.R not found. Run from the project root or from scripts_public/.")
+source(.config)
+
+suppressPackageStartupMessages({
+  library(limma)
+  library(dplyr)
+  library(tidyr)
+  library(tibble)
+  library(stringr)
+  library(readr)
+  library(purrr)
+  library(openxlsx)
+})
+```
+
+# 1. Purpose and design
+
+One cleaning-and-statistics engine runs the proteomics differential expression
+twice. The two runs differ in exactly two places:
+
+1. which Spectronaut export(s) they load (one combined report for `normall`, two
+   per-age reports for `age_normalized`), which is where the normalization
+   strategy lives, and
+2. which contrasts they run (the `age_normalized` run stays within an age
+   because the ages were normalized separately, so cross-age comparisons are
+   only run in `normall`).
+
+Everything else (contaminant handling, protein-group handling, log2, the
+missing-value filter and the limma fit) is the same function called twice. The
+run label (`normall` or `age_normalized`) is a function argument, so object
+names cannot be mismatched by hand.
+
+Decisions built into the engine:
+
+* Normalization is done in Spectronaut. This script does not re-normalize, it
+  only log2-transforms the exported quantities.
+* mHTT (UniProt `P42858`) is exported first as a standalone genotype-confirmation
+  table, then removed from the differential-expression matrix.
+* Contaminant and spike-in groups are removed. A group where every member is a
+  contaminant (or iRT) is dropped. In a mixed group (a real pig protein grouped
+  with a contaminant, 8 such groups) the contaminant member is stripped and the
+  pig protein kept. This rescues conserved endogenous proteins, including CYCS,
+  that would otherwise be lost. The two rows that are genuinely contaminant in
+  brain (a keratin and the trypsin group) are kept as well and come out flat and
+  non-significant.
+* Ordinary pig-only multi-accession groups are expanded: each member gene
+  receives the group's quantity. This adds duplicate, non-independent rows,
+  which is acceptable for the pathway analysis but slightly anti-conservative
+  for protein-level p-values.
+* The missing-value filter is the same in both runs: a protein is kept if it is
+  detected (non-NA) in at least 50 percent of the samples of at least one
+  age-by-genotype group.
+
+Outputs are overwritten in place on every run. Version control holds the
+history, so no backup copies are made.
+
+# 2. Configuration
+
+```{r params}
+# ---- thresholds and behaviour switches ----
+PARAMS <- list(
+  valid_fraction   = 0.50,     # keep protein if detected in >= 50% of one group
+  group_mode       = "expand", # "expand" or "representative"
+  mixed_group      = "strip",  # "strip" contaminant and keep pig protein, or "drop" whole group
+  htt_accession    = "P42858", # mHTT fragment: export then remove
+  spikein_accessions = c("P01012", "P00330"), # OVAL (chicken), ADE1 (yeast)
+  fdr_threshold    = 0.05
+)
+
+# ---- Spectronaut column names ----
+# The v21 protein-group exports carry these columns. Every report is checked
+# for them on loading, so a re-export with a different schema stops here.
+COLS <- list(
+  protein_group = "PG.ProteinGroups",
+  genes         = "PG.Genes",
+  organism      = "PG.Organisms",
+  protein_names = "PG.ProteinNames",
+  quantity_tag  = "PG.Quantity"     # sample columns end with this
+)
+
+# Species kept. Every other organism string marks a contaminant member.
+KEEP_ORGANISM <- "Sus scrofa"
+
+# ---- input files ----
+# Spectronaut 21 protein-group exports (the v21 exports, with PG.Organisms and
+# PG.Genes present). Raw instrument output, deposited with the data.
+FILES <- list(
+  normall  = file.path(SOURCES_DIR, "20260720_184838_Striatum_all_Report_v21.tsv"),
+  agenorm  = c(file.path(SOURCES_DIR, "20260720_191825_Striatum_8_years_Report_v21.tsv"),
+               file.path(SOURCES_DIR, "20260718_171511_Pig_striatum_4yo_Report_v21.tsv"))
+)
+
+# Spectronaut's own candidate (DAP) exports, read in the comparison chunk at the
+# end. Ratio direction there is wt / tg. They live in spectronaut_graphs/ at the
+# project root, where Spectronaut wrote them.
+CANDIDATE_FILES <- list(
+  `4yo` = file.path(BASE_DIR, "spectronaut_graphs", "Pig_striatum_4yo_candidates.tsv"),
+  `8yo` = file.path(BASE_DIR, "spectronaut_graphs", "Striatum_8_years_candidates.tsv")
+)
+
+# Sample metadata, curated by hand. It is the one file in saved_objects/ that no
+# script writes.
+META_FILE <- file.path(SAVED_OBJECTS, "metadata_proteomics_complete.csv")
+
+# ---- output folders ----
+OUTPUT_CSV_DIR <- file.path(BASE_DIR, "outputs", "csv")
+OUTPUT_QC_DIR  <- file.path(BASE_DIR, "outputs", "qc")
+for (d in c(SAVED_OBJECTS, OUTPUT_CSV_DIR, OUTPUT_QC_DIR)) {
+  dir.create(d, showWarnings = FALSE, recursive = TRUE)
+}
+```
+
+# 3. Helper functions (the shared engine)
+
+```{r helpers_read}
+# Read one Spectronaut report. Quantities use a decimal comma and the tokens
+# NaN / Filtered / empty for missing values. Any other non-numeric token is an
+# unknown export format and stops the run instead of becoming a silent NA.
+read_spectronaut <- function(path) {
+  df <- read_required(path, reader = readr::read_tsv, show_col_types = FALSE)
+  missing_cols <- setdiff(c(COLS$protein_group, COLS$genes, COLS$organism), names(df))
+  if (length(missing_cols)) {
+    stop("Columns missing from ", basename(path), ": ", paste(missing_cols, collapse = ", "))
+  }
+  # quantity columns are everything ending in the quantity tag
+  qcols <- grep(COLS$quantity_tag, names(df), value = TRUE)
+  if (!length(qcols)) stop("No ", COLS$quantity_tag, " columns in ", basename(path))
+  eu_to_numeric <- function(x) {
+    x <- as.character(x)
+    x <- str_replace_all(x, ",", ".")      # decimal comma -> point
+    x[x %in% c("NaN", "Filtered", "")] <- NA_character_
+    num <- suppressWarnings(as.numeric(x))
+    bad <- unique(x[is.na(num) & !is.na(x)])
+    if (length(bad)) {
+      stop("Unexpected non-numeric quantity tokens in ", basename(path), ": ",
+           paste(head(bad, 10), collapse = ", "))
+    }
+    num
+  }
+  df <- df %>% dplyr::mutate(across(all_of(qcols), eu_to_numeric))
+  message("  read ", basename(path), ": ", nrow(df), " protein groups, ", length(qcols), " quantity columns")
+  df
+}
+
+# Load one or more reports. Multiple reports are merged with a full join so a
+# protein present at only one age is kept (its other-age columns become NA).
+load_reports <- function(paths) {
+  reports <- lapply(paths, read_spectronaut)
+  if (length(reports) == 1) return(reports[[1]])
+  join_keys <- intersect(c(COLS$protein_group, COLS$genes),
+                         Reduce(intersect, lapply(reports, names)))
+  merged <- Reduce(function(a, b) dplyr::full_join(a, b, by = join_keys), reports)
+  # full_join suffixes the non-key duplicated columns (.x / .y). Rebuild the
+  # organism and protein-name columns by coalescing the suffixed copies. The
+  # organism column drives the contaminant filter, so the merged table is
+  # checked for it below instead of falling back to accession tags.
+  for (col in c(COLS$organism, COLS$protein_names)) {
+    dup <- grep(paste0("^", gsub("\\.", "\\\\.", col), "\\."), names(merged), value = TRUE)
+    if (length(dup)) {
+      merged[[col]] <- do.call(dplyr::coalesce, as.list(merged[dup]))
+      merged[dup] <- NULL
+    }
+  }
+  stopifnot(all(c(COLS$protein_group, COLS$genes, COLS$organism) %in% names(merged)))
+  message("  merged ", length(reports), " reports on ", paste(join_keys, collapse = " + "),
+          ": ", nrow(merged), " protein groups")
+  merged
+}
+```
+
+```{r helpers_clean}
+# Classify a protein group from its member accessions and the aligned organism
+# string, and return the cleaned, expanded expression matrix.
+clean_and_expand <- function(df) {
+
+  stopifnot(all(c(COLS$protein_group, COLS$genes, COLS$organism) %in% names(df)))
+  qcols  <- grep(COLS$quantity_tag, names(df), value = TRUE)
+  groups <- df[[COLS$protein_group]]
+  genes  <- df[[COLS$genes]]
+  orgs   <- df[[COLS$organism]]
+  qmat   <- as.matrix(df[, qcols, drop = FALSE])
+
+  # member-level contaminant test, returning the reason (or NA if it is a real
+  # target protein). The organism string decides when it is present for the
+  # member. A member with an empty organism string falls back to accession tags.
+  contaminant_reason <- function(acc, org) {
+    if (!is.na(org) && nzchar(org)) {
+      if (!str_detect(org, fixed(KEEP_ORGANISM))) return(paste0("non-target organism (", org, ")"))
+      return(NA_character_)
+    }
+    if (str_starts(acc, "Cont_"))                              return("Cont_ tag")
+    if (str_starts(acc, "iRT") || str_detect(acc, "iRT-Kit"))  return("iRT standard")
+    if (acc %in% PARAMS$spikein_accessions)                    return("spike-in (OVAL/ADE1)")
+    NA_character_
+  }
+  is_contaminant_member <- function(acc, org) !is.na(contaminant_reason(acc, org))
+
+  mhtt_rows <- integer(0)
+  keep_map  <- list()   # collects expanded rows: protein_id, gene, source group row
+  removed   <- list()   # collects every disregarded group / member with its reason
+
+  # log a disregarded group (or the stripped members of a kept group)
+  log_removed <- function(i, accs, gvec, ovec, action, reason) {
+    removed[[length(removed) + 1]] <<- tibble(
+      src_row          = i,
+      protein_group    = groups[i],
+      genes            = genes[i],
+      organisms        = orgs[i],
+      removed_members  = paste(accs, collapse = ";"),
+      removed_genes    = paste(gvec, collapse = ";"),
+      removed_organism = paste(ovec, collapse = ";"),
+      action           = action,
+      reason           = reason
+    )
+  }
+
+  for (i in seq_len(nrow(df))) {
+    accs  <- str_split(groups[i], ";")[[1]]
+    gvec  <- str_split(ifelse(is.na(genes[i]), "", genes[i]), ";")[[1]]
+    ovec  <- str_split(ifelse(is.na(orgs[i]),  "", orgs[i]),  ";")[[1]]
+    # align gene / organism vectors to accessions
+    gvec  <- gvec[seq_along(accs)]; gvec[is.na(gvec) | !nzchar(gvec)] <- NA_character_
+    ovec  <- ifelse(seq_along(accs) <= length(ovec), ovec[seq_along(accs)], NA_character_)
+
+    has_htt <- any(str_detect(accs, PARAMS$htt_accession))
+    reasons <- mapply(contaminant_reason, accs, ovec)
+    cont    <- !is.na(reasons)
+    real    <- !cont & !str_detect(accs, PARAMS$htt_accession)
+
+    if (has_htt) {                                             # export and drop, but log it
+      mhtt_rows <- c(mhtt_rows, i)
+      log_removed(i, accs, gvec, ovec, "removed_from_DE",
+                  "mHTT (P42858) exported to genotype-check table, removed from DE")
+      next
+    }
+    if (all(cont)) {                                           # pure contaminant -> drop
+      log_removed(i, accs, gvec, ovec, "group_dropped",
+                  paste0("all members contaminant: ",
+                         paste(unique(reasons[cont]), collapse = "; ")))
+      next
+    }
+    if (any(cont) && any(real)) {                              # mixed group
+      if (PARAMS$mixed_group == "drop") {                      # drop whole group
+        log_removed(i, accs, gvec, ovec, "group_dropped",
+                    paste0("mixed group dropped (drop mode): ",
+                           paste(unique(reasons[cont]), collapse = "; ")))
+        next
+      }
+      # strip contaminant members, keep the pig protein(s), and log what went
+      log_removed(i, accs[cont], gvec[cont], ovec[cont], "member_stripped_group_kept",
+                  paste0("contaminant member stripped from mixed group: ",
+                         paste(unique(reasons[cont]), collapse = "; ")))
+      accs <- accs[real]; gvec <- gvec[real]
+    }
+
+    # at this point accs/gvec are already real-only (pure and mixed groups
+    # were handled above), so no further filtering is needed.
+    if (length(accs) == 0) {
+      log_removed(i, character(0), character(0), character(0), "group_dropped",
+                  "no real members left after cleaning")
+      next
+    }
+
+    if (PARAMS$group_mode == "expand") {
+      for (k in seq_along(accs)) {
+        keep_map[[length(keep_map) + 1]] <-
+          list(protein_id = accs[k], gene_symbol = gvec[k], src = i)
+      }
+    } else { # representative: leading accession + first gene
+      keep_map[[length(keep_map) + 1]] <-
+        list(protein_id = accs[1], gene_symbol = gvec[1], src = i)
+    }
+  }
+
+  map_df <- dplyr::bind_rows(keep_map)
+  # make protein_id unique in case an accession appears in two groups
+  map_df$protein_id <- make.unique(map_df$protein_id)
+
+  expr <- qmat[map_df$src, , drop = FALSE]
+  rownames(expr) <- map_df$protein_id
+  colnames(expr) <- colnames(qmat)
+
+  annotation <- tibble(protein_id  = map_df$protein_id,
+                       gene_symbol = map_df$gene_symbol)
+
+  # mHTT genotype-confirmation table (raw quantities). The TgHD animals carry
+  # the human HTT fragment, so a striatum export without a P42858 group is the
+  # wrong export, not a data condition to work around.
+  if (length(mhtt_rows) == 0) {
+    stop("No protein group containing ", PARAMS$htt_accession,
+         " (mHTT) found in the report. The genotype check needs it.")
+  }
+  mhtt_tbl <- as_tibble(qmat[mhtt_rows, , drop = FALSE]) %>%
+    mutate(protein_group = groups[mhtt_rows], .before = 1)
+
+  # the mHTT row(s) always produce at least one removed-log entry
+  removed_tbl <- dplyr::bind_rows(removed)
+
+  list(expr = expr, annotation = annotation, mhtt = mhtt_tbl, removed = removed_tbl,
+       n_start = nrow(df), n_kept_rows = nrow(map_df), n_removed = nrow(removed_tbl))
+}
+```
+
+```{r helpers_names}
+# Turn Spectronaut sample column headers into short sample ids, e.g.
+# "[1] 11-19-2025_1972_L223_striatum_DIA.d.PG.Quantity" -> "L223".
+# A header without an L/T id is returned unchanged and is then caught by the
+# metadata check in run_pipeline.
+tidy_sample_ids <- function(x) {
+  m <- str_match(x, "_([LT][0-9]+)_")[, 2]
+  ifelse(is.na(m), x, m)
+}
+```
+
+```{r helpers_filter}
+# Keep a protein if detected in >= valid_fraction of samples in >= 1
+# age-by-genotype group. Groups use collapsed age (young/old) x genotype.
+filter_valid_values <- function(log2mat, meta, frac = PARAMS$valid_fraction) {
+  meta <- meta[match(colnames(log2mat), meta$sample_id), ]
+  grp  <- interaction(meta$age_category_collapsed, meta$genotype, drop = TRUE)
+  keep <- rep(FALSE, nrow(log2mat))
+  for (g in levels(grp)) {
+    cols <- which(grp == g)
+    det  <- rowMeans(!is.na(log2mat[, cols, drop = FALSE]))
+    keep <- keep | (det >= frac)
+  }
+  log2mat[keep, , drop = FALSE]
+}
+```
+
+```{r helpers_limma}
+# One limma contrast. `subset_expr` selects samples, `design_var` is the factor
+# tested, `ref` is its reference level, `pos` labels the coefficient of interest.
+run_contrast <- function(log2mat, meta, comparison_name,
+                         subset_expr, design_var, ref, pos, annotation) {
+  sub_meta <- meta %>% dplyr::filter(!!rlang::parse_expr(subset_expr))
+  # every selected sample must be a column of the matrix, nothing is dropped here
+  stopifnot(all(sub_meta$sample_id %in% colnames(log2mat)))
+  ids <- intersect(sub_meta$sample_id, colnames(log2mat))
+  sub_meta <- sub_meta[match(ids, sub_meta$sample_id), ]
+  mat <- log2mat[, ids, drop = FALSE]
+
+  f <- relevel(factor(sub_meta[[design_var]]), ref = ref)
+  n_per_level <- tabulate(f, nbins = nlevels(f))
+  message(sprintf("  %s: %s", comparison_name,
+                  paste(sprintf("%s n = %d", levels(f), n_per_level), collapse = ", ")))
+  if (any(n_per_level < 2)) {
+    stop("Contrast ", comparison_name, ": a level of ", design_var, " has fewer than 2 samples")
+  }
+  design <- model.matrix(~ f)
+  colnames(design) <- c("Intercept", pos)
+
+  fit <- eBayes(lmFit(mat, design))
+  res <- topTable(fit, coef = pos, number = Inf, adjust.method = "BH", sort.by = "P")
+  res$protein_id <- rownames(res)
+  res %>%
+    dplyr::left_join(annotation, by = "protein_id") %>%
+    dplyr::mutate(comparison = comparison_name,
+                  fold_change = 2 ^ logFC,
+                  direction = ifelse(logFC > 0, "Up", "Down"),
+                  significant_fdr = adj.P.Val < PARAMS$fdr_threshold) %>%
+    dplyr::select(protein_id, gene_symbol, comparison, logFC, fold_change,
+                  direction, AveExpr, t, P.Value, adj.P.Val, B, significant_fdr,
+                  dplyr::everything())
+}
+```
+
+```{r helpers_pipeline}
+# Full pipeline for one run. `contrasts_spec` is a list of contrast definitions.
+run_pipeline <- function(files, suffix, meta, contrasts_spec) {
+  message("Run: ", suffix)
+
+  raw <- load_reports(files)
+
+  # clean and expand first (the quantity columns are found by their PG.Quantity
+  # header), then shorten the sample headers to ids like L223 / T131.
+  cl <- clean_and_expand(raw)
+  colnames(cl$expr) <- tidy_sample_ids(colnames(cl$expr))
+  names(cl$mhtt)[-1] <- tidy_sample_ids(names(cl$mhtt)[-1])
+  message(sprintf("  groups in: %d  |  analysis rows out: %d  |  disregarded log rows: %d",
+                  cl$n_start, cl$n_kept_rows, cl$n_removed))
+
+  # every sample column of the report needs a metadata row. A header that did
+  # not tidy to an L/T id, or an animal missing from the metadata, stops here
+  # instead of silently leaving the contrasts.
+  missing_meta <- setdiff(colnames(cl$expr), meta$sample_id)
+  if (length(missing_meta)) {
+    stop("Run ", suffix, ": ", length(missing_meta), " sample column(s) have no row in ",
+         basename(META_FILE), ": ", paste(missing_meta, collapse = ", "))
+  }
+  common <- intersect(colnames(cl$expr), meta$sample_id)
+  expr   <- cl$expr[, common, drop = FALSE]
+  meta_s <- meta[match(common, meta$sample_id), ]
+  message(sprintf("  samples: %d of %d metadata rows present in the report",
+                  length(common), nrow(meta)))
+
+  # log2, then the valid-value filter
+  log2mat <- log2(expr)
+  log2mat[is.infinite(log2mat)] <- NA
+  log2_filt <- filter_valid_values(log2mat, meta_s)
+  message(sprintf("  rows after 50%% valid-value filter: %d", nrow(log2_filt)))
+
+  # run every contrast
+  results <- lapply(contrasts_spec, function(cs) {
+    run_contrast(log2_filt, meta_s, cs$name, cs$subset,
+                 cs$var, cs$ref, cs$pos, cl$annotation)
+  })
+  names(results) <- vapply(contrasts_spec, function(cs) cs$out, character(1))
+
+  # ---- save with the object names downstream scripts read ----
+  for (nm in names(results)) {
+    saveRDS(results[[nm]], file.path(SAVED_OBJECTS, paste0(nm, ".rds")))
+    write.csv(results[[nm]], file.path(OUTPUT_CSV_DIR, paste0(nm, ".csv")),
+              row.names = FALSE)
+  }
+  saveRDS(log2_filt, file.path(SAVED_OBJECTS, paste0("prot_log2_filtered_", suffix, ".rds")))
+  # prot_protein_annotation.rds is written by both runs and the last run wins.
+  # The age_normalized run is executed last in this script, so the file on disk
+  # describes prot_log2_filtered_age_normalized.rds. Do not pair it with the
+  # normall matrix. The results tables carry their own gene_symbol column.
+  saveRDS(cl$annotation, file.path(SAVED_OBJECTS, "prot_protein_annotation.rds"))
+  write.csv(cl$mhtt, file.path(OUTPUT_CSV_DIR,
+            paste0("prot_mHTT_genotype_check_", suffix, ".csv")), row.names = FALSE)
+  message(sprintf("  wrote %d results objects, prot_log2_filtered_%s.rds, prot_protein_annotation.rds, prot_mHTT_genotype_check_%s.csv",
+                  length(results), suffix, suffix))
+
+  # ---- disregarded-groups report (Excel) ----
+  # One workbook per run: every group/member that was dropped or stripped, with
+  # the reason, a count summary, and the mHTT rows kept for the genotype check.
+  wb <- openxlsx::createWorkbook()
+  openxlsx::addWorksheet(wb, "disregarded_groups")
+  openxlsx::writeData(wb, "disregarded_groups", cl$removed)
+  openxlsx::addWorksheet(wb, "summary")
+  openxlsx::writeData(wb, "summary",
+    dplyr::arrange(dplyr::count(cl$removed, action, reason, name = "n_rows"),
+                   dplyr::desc(n_rows)))
+  openxlsx::addWorksheet(wb, "mHTT_genotype_check")
+  openxlsx::writeData(wb, "mHTT_genotype_check", cl$mhtt)
+  xlsx_path <- file.path(OUTPUT_QC_DIR, paste0("disregarded_groups_", suffix, ".xlsx"))
+  openxlsx::saveWorkbook(wb, xlsx_path, overwrite = TRUE)
+  message(sprintf("  wrote %d disregarded rows to %s", nrow(cl$removed), basename(xlsx_path)))
+
+  list(results = results, log2_filt = log2_filt, annotation = cl$annotation,
+       mhtt = cl$mhtt, removed = cl$removed, meta = meta_s)
+}
+```
+
+# 4. Metadata
+
+```{r metadata}
+meta <- read_required(META_FILE, reader = readr::read_csv, show_col_types = FALSE)
+stopifnot(all(c("sample_id", "genotype",
+                "age_category_precise", "age_category_collapsed") %in% names(meta)))
+# written once here, both runs read the same table
+saveRDS(meta, file.path(SAVED_OBJECTS, "metadata_proteomics_complete.rds"))
+message("metadata: ", nrow(meta), " samples")
+table(meta$age_category_collapsed, meta$genotype)
+```
+
+# 5. Contrast definitions
+
+```{r contrast_specs}
+# normall: normalized across all samples together, so cross-age contrasts are
+# valid and included.
+contrasts_normall <- list(
+  list(name = "4yo_tg_vs_wt",  out = "prot_4yo_results_normall",
+       subset = 'age_category_precise == "4yo"',
+       var = "genotype", ref = "wt", pos = "tg_vs_wt"),
+  list(name = "8yo_tg_vs_wt",  out = "prot_8yo_results_normall",
+       subset = 'age_category_precise == "8yo"',
+       var = "genotype", ref = "wt", pos = "tg_vs_wt"),
+  list(name = "old_tg_vs_wt",  out = "prot_old_results_normall",
+       subset = 'age_category_collapsed == "old"',
+       var = "genotype", ref = "wt", pos = "tg_vs_wt"),
+  list(name = "wt_aging",      out = "prot_wt_aging_normall",
+       subset = 'genotype == "wt"',
+       var = "age_category_collapsed", ref = "young", pos = "old_vs_young"),
+  list(name = "tg_progression", out = "prot_tg_progression_normall",
+       subset = 'genotype == "tg"',
+       var = "age_category_collapsed", ref = "young", pos = "old_vs_young")
+)
+
+# age_normalized: each age normalized separately in Spectronaut, so only
+# within-age genotype contrasts are run (no cross-age comparisons).
+contrasts_agenorm <- list(
+  list(name = "4yo_tg_vs_wt",  out = "prot_4yo_results_age_normalized",
+       subset = 'age_category_precise == "4yo"',
+       var = "genotype", ref = "wt", pos = "tg_vs_wt"),
+  list(name = "8yo_tg_vs_wt",  out = "prot_8yo_results_age_normalized",
+       subset = 'age_category_precise == "8yo"',
+       var = "genotype", ref = "wt", pos = "tg_vs_wt"),
+  list(name = "old_tg_vs_wt",  out = "prot_old_results_age_normalized",
+       subset = 'age_category_collapsed == "old"',
+       var = "genotype", ref = "wt", pos = "tg_vs_wt")
+)
+
+# per-contrast summary printed after each run. n_rows counts matrix rows, which
+# include proteins with all-NA values in the contrast's samples (they pass the
+# valid-value filter through another group), n_tested counts proteins limma
+# returned a p-value for.
+contrast_summary <- function(results) {
+  purrr::imap_dfr(results, ~ tibble(
+    comparison  = .y,
+    n_rows      = nrow(.x),
+    n_tested    = sum(!is.na(.x$P.Value)),
+    fdr_sig     = sum(.x$significant_fdr, na.rm = TRUE),
+    nominal_sig = sum(.x$P.Value < 0.05, na.rm = TRUE)
+  ))
+}
+```
+
+# 6. Run: normall
+
+```{r run_normall}
+res_normall <- run_pipeline(FILES$normall, "normall", meta, contrasts_normall)
+contrast_summary(res_normall$results)
+```
+
+# 7. Run: age_normalized
+
+```{r run_agenorm}
+res_agenorm <- run_pipeline(FILES$agenorm, "age_normalized", meta, contrasts_agenorm)
+contrast_summary(res_agenorm$results)
+```
+
+# 8. mHTT genotype confirmation
+
+```{r mhtt_check}
+# TgHD animals carry the human HTT fragment signal, WT animals do not. This is
+# the independent genotype check before mHTT is removed from the DE set.
+mh <- res_normall$mhtt %>%
+  tidyr::pivot_longer(-protein_group, names_to = "sample_id", values_to = "quantity") %>%
+  dplyr::left_join(meta, by = "sample_id")
+mh %>%
+  dplyr::group_by(genotype) %>%
+  dplyr::summarise(n = dplyr::n(),
+                   detected = sum(!is.na(quantity)),
+                   median_quantity = median(quantity, na.rm = TRUE))
+```
+
+# 9. Compare limma DAPs against Spectronaut's own candidate list
+
+```{r compare_spectronaut}
+# Quality check, not a manuscript result. Spectronaut reports the ratio as
+# group1/group2 = wt/tg, so the tg-vs-wt log2 fold change is the negative of
+# "AVG Log2 Ratio". limma logFC is already tg minus wt. The candidate files use
+# a decimal comma, so they are read as text and converted by hand.
+read_candidates <- function(path) {
+  raw <- read_required(path, reader = readr::read_tsv, show_col_types = FALSE,
+                       col_types = readr::cols(.default = readr::col_character()))
+  numify <- function(x) as.numeric(gsub(",", ".", x))
+  tibble::tibble(
+    gene_symbol        = raw$Genes,
+    protein_group      = raw$ProteinGroups,
+    spec_log2_tg_vs_wt = -numify(raw$`AVG Log2 Ratio`),
+    spec_pvalue        = numify(raw$Pvalue),
+    spec_qvalue        = numify(raw$Qvalue)
+  )
+}
+
+compare_one <- function(cand_path, limma_res, label) {
+  read_candidates(cand_path) %>%
+    dplyr::left_join(
+      dplyr::select(limma_res, gene_symbol, limma_logFC = logFC,
+                    limma_P = P.Value, limma_adjP = adj.P.Val,
+                    limma_fdr_sig = significant_fdr),
+      by = "gene_symbol") %>%
+    dplyr::mutate(
+      contrast        = label,
+      in_limma_table  = !is.na(limma_logFC),
+      direction_agree = dplyr::if_else(in_limma_table,
+                          sign(spec_log2_tg_vs_wt) == sign(limma_logFC), NA))
+}
+
+cmp <- dplyr::bind_rows(
+  compare_one(CANDIDATE_FILES$`4yo`, res_normall$results$prot_4yo_results_normall, "4yo"),
+  compare_one(CANDIDATE_FILES$`8yo`, res_normall$results$prot_8yo_results_normall, "8yo")
+)
+cmp %>% dplyr::select(gene_symbol, contrast, spec_log2_tg_vs_wt, limma_logFC,
+                      limma_adjP, direction_agree)
+
+# headline: do the methods agree on direction, and are the Spectronaut hits also
+# FDR-significant under limma? A candidate missing from the limma table was
+# dropped by the valid-value filter, so Spectronaut's call rests on imputation.
+cmp %>% dplyr::summarise(
+  n_candidates       = dplyr::n(),
+  found_in_limma     = sum(in_limma_table),
+  direction_agree    = sum(direction_agree, na.rm = TRUE),
+  also_limma_fdr_sig = sum(limma_fdr_sig, na.rm = TRUE))
+
+openxlsx::write.xlsx(cmp, file.path(OUTPUT_QC_DIR, "spectronaut_vs_limma_candidates.xlsx"))
+message("wrote spectronaut_vs_limma_candidates.xlsx, ", nrow(cmp), " candidates")
+```
+
+# 10. Session info
+
+```{r session}
+sessionInfo()
+```

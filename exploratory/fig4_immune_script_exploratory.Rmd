@@ -1,0 +1,850 @@
+---
+title: "fig4_immune_script_exploratory"
+output: html_document
+---
+
+Panels parked from fig4_immune_script.Rmd that the manuscript does not use. Nothing
+downstream reads anything produced here, the files go to the fig4 working folders only.
+
+The chunks are the original code. The parked panels are the plain (non-clustered) KEGG
+and GO:BP immune panel, the glial marker-set GSEA dot plot (Panel B), the homeostatic
+versus DAM microglia gene heatmap (Panel C, replaced by the microglial state panel), the
+clustered KEGG and GO:BP immune panel with its redundancy table, and four gene panels
+drawn from the marker sets as stored (complement plus fractalkine without functional
+groups, the T-cell panel in two layouts, the MHC-II plus IFN reactive microglia panel).
+The setup below rebuilds the inputs the way the main script does, so this file runs on
+its own after the pipeline scripts.
+
+# 1. Setup
+
+```{r setup, warning = TRUE, message = TRUE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE,
+                      fig.width = 10, fig.height = 8)
+script_name <- "fig4_neuroinflammation"
+
+## Shared configuration. Finds the project root and defines every folder.
+.config <- c("config.R", "../config.R", "../../config.R", "scripts_public/config.R")
+.config <- .config[file.exists(.config)][1]
+if (is.na(.config)) stop("config.R not found. Run from the project root or from scripts_public/.")
+source(.config)
+
+library(ComplexHeatmap)
+library(circlize)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(ggplot2)
+library(scales)
+
+.helpers <- file.path(BASE_DIR, "scripts_public", "08_figures", "helpers")
+source(file.path(.helpers, "_common_theme.R"))
+source(file.path(.helpers, "dot_heatmap_aesthetics.R"))
+source(file.path(.helpers, "gsea_dot_heatmap_utils.R"))
+source(file.path(.helpers, "heatmap_save_utils.R"))
+source(file.path(.helpers, "gene_symbol_dedup.R"))
+source(file.path(.helpers, "pathway_redundancy_utils.R"))
+
+FIG4_OUTPUT <- file.path(FIG_DIR, "fig4_neuroinflammation", "output")
+FIG4_DATA   <- file.path(FIG_DIR, "fig4_neuroinflammation", "data")
+dir.create(FIG4_OUTPUT, showWarnings = FALSE, recursive = TRUE)
+dir.create(FIG4_DATA, showWarnings = FALSE, recursive = TRUE)
+
+protein_boost_gsea <- 4
+
+pub_mapping <- c(
+  "rnaseq_4yo"       = "RNA_4yo",
+  "prot_agenorm_4yo" = "Prot_4yo",
+  "rnaseq_8yo"       = "RNA_8yo",
+  "prot_agenorm_old" = "Prot_8yo"
+)
+to_plot_columns <- function(df) {
+  df %>%
+    dplyr::mutate(Dataset_Comparison_lower = tolower(Dataset_Comparison)) %>%
+    dplyr::filter(Dataset_Comparison_lower %in% names(pub_mapping)) %>%
+    dplyr::mutate(
+      Plot_Column = pub_mapping[Dataset_Comparison_lower],
+      Plot_Column = factor(Plot_Column, levels = c("RNA_4yo", "Prot_4yo", "RNA_8yo", "Prot_8yo")),
+      Significant = p.adjust < 0.05
+    )
+}
+```
+
+# 2. Inputs, built as in the main script
+
+```{r build_gsea_annotated}
+gsea_master_standard <- read_required(file.path(GSEA_DIR, "GSEA_master_results.rds"),
+                                      producer = "04_gsea/gsea_main.Rmd")
+# EXTENDED_GSEA_FLAT is the shipped copy of the manuscript run (README section 4.6).
+gsea_extended_flat <- read_required(EXTENDED_GSEA_FLAT)
+pathway_metadata <- read_required(PATHWAY_META_RDS,
+                                  producer = "05_pathway_metadata/pathway_metadata.Rmd")
+if (nrow(gsea_extended_flat) == 0) stop("The extended GSEA flat table has no rows: ", EXTENDED_GSEA_FLAT)
+
+extract_gsea_df <- function(gsea_result, dataset, comparison, database, organism) {
+  if (is.null(gsea_result)) return(NULL)
+  as.data.frame(gsea_result) %>%
+    mutate(
+      Dataset = dataset,
+      Comparison = comparison,
+      Database = database,
+      Organism = organism
+    ) %>%
+    select(
+      Pathway_ID = ID,
+      Pathway_Name = Description,
+      Dataset, Comparison, Database, Organism,
+      NES, pvalue, p.adjust, setSize,
+      everything()
+    )
+}
+
+gsea_slots <- list(
+  list(slot = "kegg_pig",   database = "KEGG",     organism = "pig",   go = FALSE),
+  list(slot = "kegg_human", database = "KEGG",     organism = "human", go = FALSE),
+  list(slot = "go_pig",     database = "GO",       organism = "pig",   go = TRUE),
+  list(slot = "go_human",   database = "GO",       organism = "human", go = TRUE),
+  list(slot = "reactome",   database = "Reactome", organism = "human", go = FALSE)
+)
+
+all_gsea_results <- list()
+for (s in gsea_slots) {
+  slot_data <- gsea_master_standard[[s$slot]]
+  if (is.null(slot_data)) {
+    stop("GSEA master has no '", s$slot, "' slot. It is written by 04_gsea/gsea_main.Rmd.")
+  }
+  for (dataset in names(slot_data)) {
+    for (comparison in names(slot_data[[dataset]])) {
+      leaf <- slot_data[[dataset]][[comparison]]
+      parts <- if (s$go) list(GO_BP = leaf$GO_BP, GO_CC = leaf$GO_CC) else setNames(list(leaf), s$database)
+      for (db in names(parts)) {
+        if (is.null(parts[[db]])) {
+          warning(sprintf("GSEA master: %s / %s / %s / %s is NULL, nothing extracted",
+                          s$slot, dataset, comparison, db))
+          next
+        }
+        df <- extract_gsea_df(parts[[db]], dataset, comparison, db, s$organism)
+        if (nrow(df) == 0) next
+        all_gsea_results[[length(all_gsea_results) + 1]] <- df
+      }
+    }
+  }
+}
+
+# The flat table carries Omics "RNA" / "Prot" and Normalization "agenorm" / "normall",
+# so the two "Protein" tests never match and proteomics rows get a capitalised Dataset
+# string. to_plot_columns() lower-cases Dataset_Comparison before the lookup.
+gsea_extended_standardized <- gsea_extended_flat %>%
+  mutate(
+    Pathway_ID = ID,
+    Pathway_Name = Description,
+    Dataset = case_when(
+      Omics == "RNA" ~ "rnaseq",
+      Omics == "Protein" & Normalization == "normall" ~ "prot_normall",
+      Omics == "Protein" & Normalization == "age_norm" ~ "prot_agenorm",
+      TRUE ~ paste0(Omics, "_", Normalization)
+    ),
+    Organism = "human"
+  ) %>%
+  select(
+    Pathway_ID, Pathway_Name,
+    Dataset, Comparison, Database, Organism,
+    NES, pvalue, p.adjust, setSize,
+    everything()
+  ) %>%
+  select(-any_of(c("ID", "Description", "Omics", "Normalization")))
+all_gsea_results[[length(all_gsea_results) + 1]] <- gsea_extended_standardized
+
+gsea_long <- bind_rows(all_gsea_results)
+gsea_annotated <- gsea_long %>%
+  dplyr::left_join(
+    pathway_metadata %>% dplyr::select(Pathway_ID, Organism, Master_Theme, HD_Relevant),
+    by = c("Pathway_ID", "Organism")
+  )
+if (nrow(gsea_annotated) != nrow(gsea_long)) {
+  stop("The pathway metadata join changed the row count (", nrow(gsea_long), " to ",
+       nrow(gsea_annotated), ").")
+}
+gsea_annotated <- gsea_annotated %>%
+  mutate(
+    Master_Theme = ifelse(is.na(Master_Theme), "Other", Master_Theme),
+    HD_Relevant = ifelse(is.na(HD_Relevant), FALSE, HD_Relevant),
+    Significant = p.adjust < 0.05,
+    Direction = ifelse(NES > 0, "Up", "Down"),
+    Dataset_Comparison = paste(Dataset, Comparison, sep = "_"),
+    Is_Core_Comparison = Comparison %in% c("4yo", "8yo", "old")
+  )
+message(sprintf("gsea_annotated: %d rows", nrow(gsea_annotated)))
+
+immune_data <- gsea_annotated %>%
+  dplyr::filter(Master_Theme == "Immune_Inflammation", Organism == "human") %>%
+  to_plot_columns()
+if (nrow(immune_data) == 0) stop("No Immune_Inflammation rows for the four display columns")
+```
+
+```{r load_markers_gsea_custom_DE}
+marker_genesets <- read_required(MARKER_SETS_RDS, producer = "03_markers/markers_to_GSEA_lists.Rmd")
+
+# Custom marker-set GSEA, flattened to one row per set and comparison
+gsea_custom <- read_required(file.path(GSEA_DIR, "gsea_custom_all.rds"), producer = "04_gsea/gsea_main.Rmd")
+
+marker_gsea_list <- list()
+for (dataset in names(gsea_custom)) {
+  for (comparison in names(gsea_custom[[dataset]])) {
+    result <- gsea_custom[[dataset]][[comparison]]
+    if (!is.null(result) && inherits(result, "gseaResult")) {
+      df <- as.data.frame(result)
+      if (nrow(df) > 0) {
+        df$Dataset <- dataset
+        df$Comparison <- comparison
+        df$Dataset_Comparison <- paste0(dataset, "_", comparison)
+        marker_gsea_list[[paste0(dataset, "_", comparison)]] <- df
+      }
+    }
+  }
+}
+if (length(marker_gsea_list) == 0) stop("gsea_custom_all.rds holds no gseaResult with rows")
+
+marker_gsea_combined <- dplyr::bind_rows(marker_gsea_list) %>%
+  dplyr::mutate(
+    Tier = case_when(
+      str_detect(ID, "_core$") ~ "core",
+      str_detect(ID, "_standard$") ~ "standard",
+      str_detect(ID, "_extended$") ~ "extended",
+      TRUE ~ "unknown"
+    ),
+    Marker_Name = str_remove(ID, "_(core|standard|extended)$"),
+    Significant = p.adjust < 0.05,
+    Direction = ifelse(NES > 0, "Up", "Down")
+  )
+all_custom <- marker_gsea_combined
+message(sprintf("Marker GSEA: %d rows, comparisons %s", nrow(marker_gsea_combined),
+                paste(unique(marker_gsea_combined$Dataset_Comparison), collapse = ", ")))
+
+results_4yo <- drop_duplicate_symbol_copies(
+  read_required(file.path(SAVED_OBJECTS, "results_4yo_annotated.rds"), producer = "01_rnaseq_DE/rnaseq_DE.Rmd"),
+  what = "results_4yo")
+results_8yo <- drop_duplicate_symbol_copies(
+  read_required(file.path(SAVED_OBJECTS, "results_8yo_annotated.rds"), producer = "01_rnaseq_DE/rnaseq_DE.Rmd"),
+  what = "results_8yo")
+prot_4yo <- read_required(file.path(SAVED_OBJECTS, "prot_4yo_results_age_normalized.rds"),
+                          producer = "02_proteomics_DE/proteomics_DE.Rmd")
+prot_8yo <- read_required(file.path(SAVED_OBJECTS, "prot_old_results_age_normalized.rds"),
+                          producer = "02_proteomics_DE/proteomics_DE.Rmd")
+
+gene_sets <- pr_gene_sets_cached(BASE_DIR)
+```
+
+# 3. Plain KEGG and GO:BP immune panel (A2, not clustered)
+
+```{r panel_A2_kegg_go_plain}
+# =============================================================================
+# Panel A2: KEGG + GO_BP filtered (ensures multi-DB strip renders)
+# =============================================================================
+
+cat("--- A2: KEGG + GO_BP only ---\n")
+
+immune_kegg_go <- immune_data %>%
+  dplyr::filter(Database %in% c("KEGG", "GO_BP"))
+
+cat("  KEGG + GO_BP immune pathways:", nrow(immune_kegg_go), "rows\n")
+cat("  Significant:", sum(immune_kegg_go$Significant), "\n\n")
+
+p_immune_A2 <- create_gsea_dot_heatmap(
+  immune_kegg_go,
+  title = "Immune & Inflammation",
+  subtitle = "KEGG + GO:BP",
+  max_pathways = 30,
+  show_db_strip = TRUE,
+  protein_boost = protein_boost_gsea
+)
+
+if (!is.null(p_immune_A2)) {
+  n_paths <- n_distinct(immune_kegg_go$Pathway_Name[immune_kegg_go$Significant])
+  plot_height <- max(6, min(30, n_paths) * 0.18 + 2)
+
+  invisible(ggsave(file.path(FIG4_OUTPUT, paste0("fig4_A2_immune_KEGG_GO_", script_name, ".pdf")),
+         p_immune_A2, width = 4, height = plot_height))
+  invisible(ggsave(file.path(FIG4_OUTPUT, paste0("fig4_A2_immune_KEGG_GO_", script_name, ".png")),
+         p_immune_A2, width = 4, height = plot_height, dpi = 300))
+  cat("  Saved: fig4_A2_immune_KEGG_GO\n")
+  print(p_immune_A2)
+}
+```
+
+# 4. Glial marker-set GSEA dot plot (Panel B)
+
+```{r panel_B_glial_marker_gsea}
+# =============================================================================
+# Panel B - Standard tier only
+# =============================================================================
+
+# Dataset_Comparison to display column mapping (fig2 convention)
+pub_mapping <- c(
+  "rnaseq_4yo" = "RNA_4yo",
+  "prot_agenorm_4yo" = "Prot_4yo",
+  "rnaseq_8yo" = "RNA_8yo",
+  "prot_agenorm_old" = "Prot_8yo"
+)
+
+# Define glial marker sets from curated geneset names (NOT regex)
+# Source: marker_genesets loaded from 260209_marker_genesets.rds
+# Cell-type assignment uses exact geneset name prefix matching
+glial_geneset_celltype <- c(
+  "Microglia" = "Microglia",
+  # Homeostatic_Microglia left out, 22 of 29 genes overlap with Microglia (subset, no independent info)
+  "M1_Proinflammatory_Microglia" = "Microglia",
+  "M2_Antiinflammatory_Microglia" = "Microglia",
+  "Oligodendrocyte" = "Oligodendrocyte",
+  "Astrocyte" = "Astrocyte",
+  "Pan_Reactive_Astrocyte" = "Astrocyte"
+)
+
+# Build list of standard-tier glial geneset IDs
+glial_standard_ids <- paste0(names(glial_geneset_celltype), "_standard")
+
+glial_standard <- all_custom %>%
+  dplyr::filter(
+    ID %in% glial_standard_ids,
+    Comparison %in% c("4yo", "8yo", "old")
+  ) %>%
+  dplyr::mutate(
+    Dataset_Comparison = paste(Dataset, Comparison, sep = "_"),
+    Dataset_Comparison_lower = tolower(Dataset_Comparison)
+  ) %>%
+  dplyr::filter(Dataset_Comparison_lower %in% names(pub_mapping)) %>%
+  dplyr::mutate(
+    Plot_Column = pub_mapping[Dataset_Comparison_lower],
+    Plot_Column = factor(Plot_Column, levels = c("RNA_4yo", "Prot_4yo", "RNA_8yo", "Prot_8yo")),
+    Significant = p.adjust < 0.05,
+    Sig_Nominal = pvalue < 0.05 & !Significant,
+    Marker_Clean = ID %>%
+      str_remove("_standard$") %>%
+      str_replace_all("_", " "),
+    # Cell type from curated lookup, NOT regex
+    Geneset_Base = str_remove(ID, "_standard$"),
+    Cell_Type = glial_geneset_celltype[Geneset_Base],
+    Cell_Type = factor(Cell_Type, levels = c("Microglia", "Astrocyte", "Oligodendrocyte"))
+  )
+
+cat("Standard markers:", n_distinct(glial_standard$Marker_Clean), "\n")
+cat("  Cell types found:", paste(unique(na.omit(glial_standard$Cell_Type)), collapse = ", "), "\n")
+
+marker_order <- glial_standard %>%
+  dplyr::filter(Plot_Column == "RNA_8yo") %>%
+  dplyr::group_by(Marker_Clean, Cell_Type) %>%
+  dplyr::summarise(NES_8yo = mean(NES, na.rm = TRUE), .groups = "drop") %>%
+  dplyr::arrange(Cell_Type, desc(NES_8yo))
+
+# Dot encoding: matches fig2 convention (color=NES gradient, size=sqrt(-log10(FDR)))
+glial_standard <- glial_standard %>%
+  dplyr::mutate(
+    Marker_Clean = factor(Marker_Clean, levels = rev(marker_order$Marker_Clean)),
+    neg_log_fdr = pmin(-log10(p.adjust + 1e-10), 8),
+    size_val = sqrt(neg_log_fdr)
+  )
+
+n_markers <- n_distinct(glial_standard$Marker_Clean)
+
+celltype_colors <- c(
+  "Microglia" = "#E41A1C",
+  "Astrocyte" = "#377EB8",
+  "Oligodendrocyte" = "#4DAF4A"
+)
+
+strip_data <- marker_order %>%
+  dplyr::mutate(Marker_Clean = factor(Marker_Clean, levels = rev(marker_order$Marker_Clean)))
+
+# Panel B dot heatmap: fig2 convention (color=NES gradient, size=sqrt(-log10(FDR)))
+p_glial_std <- ggplot(glial_standard, aes(x = Plot_Column, y = Marker_Clean)) +
+  geom_segment(data = strip_data,
+               aes(x = 0.7, xend = 4.3, y = Marker_Clean, yend = Marker_Clean),
+               color = "grey85", linewidth = 0.2, inherit.aes = FALSE) +
+  # Non-significant (small grey, fixed size)
+  geom_point(data = glial_standard %>% dplyr::filter(!Significant & !Sig_Nominal),
+             color = "grey85", size = 1.0, shape = 16) +
+  # Nominal (grey, sized)
+  geom_point(data = glial_standard %>% dplyr::filter(Sig_Nominal),
+             aes(size = size_val),
+             color = "grey70", alpha = 0.6, shape = 16) +
+  # FDR significant (color = NES gradient, size = sqrt(-log10(FDR)))
+  geom_point(data = glial_standard %>% dplyr::filter(Significant),
+             aes(color = NES, size = size_val),
+             shape = 16) +
+  geom_vline(xintercept = 2.5, linetype = "dashed", color = "grey60", linewidth = 0.5) +
+  # NES color gradient (matching fig2)
+  scale_color_gradient2(
+    low = "#2166AC", mid = "white", high = "#B2182B", midpoint = 0,
+    limits = c(-4, 4), oob = scales::squish,
+    name = "NES",
+    guide = guide_colorbar(order = 1, barwidth = 0.8, barheight = 4)
+  ) +
+  # Size: sqrt(-log10(FDR)), marker range (matching fig2)
+  scale_size_continuous(
+    range = c(1.2, 4.8),
+    limits = c(sqrt(1.3), sqrt(8)),
+    breaks = sqrt(c(2, 4, 6)),
+    labels = c("2", "4", "6"),
+    name = expression(-log[10](FDR)),
+    guide = guide_legend(order = 2, override.aes = list(color = "grey50"))
+  ) +
+  scale_x_discrete(expand = expansion(mult = c(0.02, 0.04))) +
+  # Headers
+  annotate("text", x = 1.5, y = n_markers + 1.0, label = "4y", fontface = "bold", size = 3) +
+  annotate("text", x = 3.5, y = n_markers + 1.0, label = "8y/7-8y", fontface = "bold", size = 3) +
+  annotate("text", x = 1, y = n_markers + 0.5, label = "RNA", size = 2.5) +
+  annotate("text", x = 2, y = n_markers + 0.5, label = "Prot", size = 2.5) +
+  annotate("text", x = 3, y = n_markers + 0.5, label = "RNA", size = 2.5) +
+  annotate("text", x = 4, y = n_markers + 0.5, label = "Prot", size = 2.5) +
+  labs(
+    title = "Glial Cell-Type Markers",
+    subtitle = "GSEA on marker gene sets (standard tier)",
+    x = NULL, y = NULL
+  ) +
+  theme_minimal(base_size = 9) +
+  theme(
+    plot.title = element_text(face = "bold", size = 11, hjust = 0.5),
+    plot.subtitle = element_text(size = 9, hjust = 0.5, color = "grey40"),
+    axis.text.x = element_blank(),
+    axis.text.y = element_text(size = 8),
+    axis.ticks = element_blank(),
+    panel.grid = element_blank(),
+    panel.border = element_rect(color = "grey60", fill = NA, linewidth = 0.4),
+    legend.position = "right",
+    legend.box = "vertical",
+    legend.title = element_text(size = 8),
+    legend.text = element_text(size = 7),
+    plot.margin = margin(t = 10, r = 8, b = 12, l = 5)
+  ) +
+  coord_cartesian(clip = "off", xlim = c(0.5, 4.5), ylim = c(-0.5, n_markers + 1.5))
+
+print(p_glial_std)
+
+plot_height <- max(4, n_markers * 0.35 + 2)
+
+invisible(ggsave(file.path(FIG4_OUTPUT, paste0("fig4_B_glial_standard_", script_name, ".pdf")),
+       p_glial_std, width = 3.8, height = plot_height))
+invisible(ggsave(file.path(FIG4_OUTPUT, paste0("fig4_B_glial_standard_", script_name, ".png")),
+       p_glial_std, width = 3.8, height = plot_height, dpi = 300))
+
+cat("Saved: fig4_B_glial_standard\n")
+```
+
+# 5. Homeostatic versus DAM microglia gene heatmap (Panel C)
+
+```{r panel_C_glial_genes}
+# =============================================================================
+# PANEL C: Combined glial gene-level heatmap
+# Source: marker_genesets RDS (curated, same as GSEA input)
+# Aesthetics: fig3 mitochondrial style (compact, row_split, col_split)
+# Sourcing: fig2 pattern (prepare_gene_heatmap_data)
+# =============================================================================
+
+cat("\n\n=== PANEL C: COMBINED GLIAL GENE HEATMAP ===\n\n")
+
+# Define which marker sets to display and their display groups
+# These are the exact geneset names from 260209_marker_genesets.rds
+panel_c_markers <- list(
+  "Homeostatic_Microglia" = "Homeostatic",
+  "Microglia_DAM"         = "DAM"
+)
+
+# Extract genes from curated marker_genesets (standard tier)
+all_panel_c_genes <- c()
+gene_to_group <- c()
+
+for (marker_name in names(panel_c_markers)) {
+  set_name <- paste0(marker_name, "_standard")
+  if (set_name %in% names(marker_genesets)) {
+    genes <- marker_genesets[[set_name]]
+    cat("  ", panel_c_markers[[marker_name]], ":", length(genes), "genes (", set_name, ")\n")
+    # Only add genes not already assigned to a group (no duplicates)
+    new_genes <- setdiff(genes, names(gene_to_group))
+    gene_to_group[new_genes] <- panel_c_markers[[marker_name]]
+    all_panel_c_genes <- c(all_panel_c_genes, new_genes)
+  } else {
+    stop("Marker set not found: ", set_name)
+  }
+}
+
+all_panel_c_genes <- unique(all_panel_c_genes)
+cat("\n  Total unique genes:", length(all_panel_c_genes), "\n\n")
+
+# Extract DE data (fig2 pattern: from loaded results objects, deduplicated)
+rna_4yo_c <- results_4yo %>%
+  dplyr::filter(gene_symbol %in% all_panel_c_genes) %>%
+  dplyr::select(gene_symbol, log2FoldChange, padj) %>%
+  dplyr::distinct(gene_symbol, .keep_all = TRUE) %>%
+  dplyr::rename(log2FC_RNA_4yo = log2FoldChange, padj_RNA_4yo = padj)
+
+rna_8yo_c <- results_8yo %>%
+  dplyr::filter(gene_symbol %in% all_panel_c_genes) %>%
+  dplyr::select(gene_symbol, log2FoldChange, padj) %>%
+  dplyr::distinct(gene_symbol, .keep_all = TRUE) %>%
+  dplyr::rename(log2FC_RNA_8yo = log2FoldChange, padj_RNA_8yo = padj)
+
+prot_4yo_c <- NULL
+prot_8yo_c <- NULL
+
+if (!is.null(prot_4yo)) {
+  gene_col <- intersect(c("gene_symbol", "Gene", "Gene.Symbol", "SYMBOL"), names(prot_4yo))[1]
+  lfc_col <- intersect(c("logFC", "log2FoldChange", "log2FC"), names(prot_4yo))[1]
+  if (!is.na(gene_col) && !is.na(lfc_col)) {
+    prot_4yo_c <- prot_4yo %>%
+      dplyr::rename(gene_symbol = !!sym(gene_col), log2FC_Prot_4yo = !!sym(lfc_col)) %>%
+      dplyr::filter(gene_symbol %in% all_panel_c_genes) %>%
+      dplyr::select(gene_symbol, log2FC_Prot_4yo) %>%
+      dplyr::distinct(gene_symbol, .keep_all = TRUE)
+  }
+}
+
+if (!is.null(prot_8yo)) {
+  gene_col <- intersect(c("gene_symbol", "Gene", "Gene.Symbol", "SYMBOL"), names(prot_8yo))[1]
+  lfc_col <- intersect(c("logFC", "log2FoldChange", "log2FC"), names(prot_8yo))[1]
+  if (!is.na(gene_col) && !is.na(lfc_col)) {
+    prot_8yo_c <- prot_8yo %>%
+      dplyr::rename(gene_symbol = !!sym(gene_col), log2FC_Prot_8yo = !!sym(lfc_col)) %>%
+      dplyr::filter(gene_symbol %in% all_panel_c_genes) %>%
+      dplyr::select(gene_symbol, log2FC_Prot_8yo) %>%
+      dplyr::distinct(gene_symbol, .keep_all = TRUE)
+  }
+}
+
+# Merge all layers
+gene_data <- data.frame(gene_symbol = all_panel_c_genes, stringsAsFactors = FALSE) %>%
+  dplyr::left_join(rna_4yo_c, by = "gene_symbol") %>%
+  dplyr::left_join(rna_8yo_c, by = "gene_symbol")
+
+if (!is.null(prot_4yo_c)) gene_data <- gene_data %>% dplyr::left_join(prot_4yo_c, by = "gene_symbol")
+if (!is.null(prot_8yo_c)) gene_data <- gene_data %>% dplyr::left_join(prot_8yo_c, by = "gene_symbol")
+
+# Assign cell type from curated lookup
+gene_data <- gene_data %>%
+  dplyr::mutate(
+    Cell_Type = gene_to_group[gene_symbol],
+    Cell_Type = factor(Cell_Type, levels = unname(unlist(panel_c_markers)))
+  ) %>%
+  dplyr::arrange(Cell_Type, desc(abs(log2FC_RNA_8yo)))
+
+# Keep ALL set genes (undetected ones show as grey) so the panel shows the
+# COMPLETE marker set, not only the genes that moved.
+lfc_cols <- intersect(c("log2FC_RNA_4yo", "log2FC_Prot_4yo", "log2FC_RNA_8yo", "log2FC_Prot_8yo"),
+                      names(gene_data))
+
+n_genes <- nrow(gene_data)
+n_rna <- sum(!is.na(gene_data$log2FC_RNA_8yo))
+n_prot <- if ("log2FC_Prot_8yo" %in% names(gene_data)) sum(!is.na(gene_data$log2FC_Prot_8yo)) else 0
+cat("  Gene data:", n_genes, "genes (", n_rna, "RNA,", n_prot, "Prot)\n")
+
+# Build matrix
+mat_df <- gene_data[, c("gene_symbol", lfc_cols), drop = FALSE]
+mat <- as.matrix(mat_df[, lfc_cols, drop = FALSE])
+rownames(mat) <- mat_df$gene_symbol
+
+# Display column names (age is in column_split header, so just omics type here)
+col_labels <- c("log2FC_RNA_4yo" = "RNA", "log2FC_Prot_4yo" = "Prot",
+                "log2FC_RNA_8yo" = "RNA", "log2FC_Prot_8yo" = "Prot")
+colnames(mat) <- col_labels[colnames(mat)]
+
+# Significance stars (RNA FDR only, tiered: */(**)/(***))
+padj_cols_avail <- intersect(c("padj_RNA_4yo", "padj_RNA_8yo"), names(gene_data))
+sig_symbols <- matrix("", nrow = nrow(mat), ncol = ncol(mat))
+rownames(sig_symbols) <- rownames(mat)
+
+# Column positions: 1=RNA_4yo, 2=Prot_4yo, 3=RNA_8yo, 4=Prot_8yo
+# (column labels are just "RNA"/"Prot"; age is in column_split header)
+if ("padj_RNA_4yo" %in% padj_cols_avail) {
+  j <- which(names(col_labels) == "log2FC_RNA_4yo")  # position 1
+  pvals <- gene_data$padj_RNA_4yo
+  sig_symbols[!is.na(pvals) & pvals < 0.001, j] <- "***"
+  sig_symbols[!is.na(pvals) & pvals >= 0.001 & pvals < 0.01, j] <- "**"
+  sig_symbols[!is.na(pvals) & pvals >= 0.01 & pvals < 0.05, j] <- "*"
+}
+if ("padj_RNA_8yo" %in% padj_cols_avail) {
+  j <- which(names(col_labels) == "log2FC_RNA_8yo")  # position 3
+  pvals <- gene_data$padj_RNA_8yo
+  sig_symbols[!is.na(pvals) & pvals < 0.001, j] <- "***"
+  sig_symbols[!is.na(pvals) & pvals >= 0.001 & pvals < 0.01, j] <- "**"
+  sig_symbols[!is.na(pvals) & pvals >= 0.01 & pvals < 0.05, j] <- "*"
+}
+
+# Color scale (fig3 style: capped at +/-2, neutral background)
+col_fun <- colorRamp2(c(-2, 0, 2), c("#4575B4", "#F5F5F5", "#D4786C"))
+
+# Column split
+col_split <- factor(c("4y", "4y", "8y/7-8y", "8y/7-8y")[1:ncol(mat)],
+                    levels = c("4y", "8y/7-8y"))
+
+# Row split by marker group
+row_split <- gene_data$Cell_Type
+
+# Cell height, fixed cell for 11 pt gene names (HM_CELL_H_CM)
+cell_height <- HM_CELL_H_CM
+
+# Create heatmap (fig3 aesthetics, 11 pt names and legend)
+ht <- Heatmap(
+  mat,
+  name = "log2FC",
+  col = col_fun,
+  na_col = "grey90",
+
+  # Row settings
+  cluster_rows = FALSE,
+  row_split = row_split,
+  row_title_rot = 0,
+  row_title_gp = gpar(fontsize = TEXT_PT, fontface = "bold"),
+  row_gap = unit(1.5, "mm"),
+  show_row_names = TRUE,
+  row_names_gp = gpar(fontsize = TEXT_PT),
+  row_names_side = "left",
+
+  # Column settings
+  cluster_columns = FALSE,
+  column_split = col_split,
+  column_title_gp = gpar(fontsize = TEXT_PT, fontface = "bold"),
+  column_gap = unit(2, "mm"),
+  show_column_names = TRUE,
+  column_names_side = "top",
+  column_names_gp = gpar(fontsize = TEXT_PT),
+  column_names_rot = 0,
+  column_names_centered = TRUE,
+
+  # Border around each heatmap slice
+  border = TRUE,
+  border_gp = gpar(col = "grey60", lwd = 0.2),
+
+  # Cells
+  rect_gp = gpar(col = "white", lwd = 0.3),
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    if (!is.na(mat[i, j]) && sig_symbols[i, j] != "") {
+      grid.text(sig_symbols[i, j], x, y, gp = gpar(fontsize = HM_STAR_PT, col = "black"))
+    }
+  },
+
+  # Size
+  width = unit(ncol(mat) * HM_COL_W_CM, "cm"),
+  height = unit(n_genes * cell_height, "cm"),
+
+  # Legend
+  heatmap_legend_param = list(
+    title = "log2FC\n(TgHD vs WT)",
+    title_gp = gpar(fontsize = TEXT_PT, fontface = "bold"),
+    labels_gp = gpar(fontsize = TEXT_PT),
+    at = c(-2, -1, 0, 1, 2),
+    legend_height = unit(3.5, "cm"),
+    direction = "vertical"
+  ),
+  show_heatmap_legend = TRUE
+)
+
+# Save at the measured size
+.draw_glial <- list(column_title = "Microglia: homeostatic vs DAM",
+                    column_title_gp = gpar(fontsize = TITLE_PT, fontface = "bold"),
+                    heatmap_legend_side = "right",
+                    padding = unit(c(2, 8, 4, 2), "mm"))
+hm_save(ht,
+        base_name = paste0("fig4_C_glial_genes_", script_name),
+        dirs      = FIG4_OUTPUT,
+        draw_args = .draw_glial)
+
+cat("\nSaved: fig4_C_glial_genes (", n_genes, " genes)\n")
+
+# Inline display for notebook
+do.call(draw, c(list(ht), .draw_glial))
+
+# Export gene data as CSV backup
+export_data <- gene_data %>%
+  dplyr::mutate(across(where(is.numeric), ~round(., 4)))
+
+write.csv(export_data,
+          file.path(FIG4_DATA, paste0("fig4_C_glial_genes_", script_name, ".csv")),
+          row.names = FALSE)
+
+cat("Exported CSV backup\n")
+```
+
+# 6. Clustered KEGG and GO:BP immune panel (A2) with its redundancy table
+
+```{r panel_A2_clustered}
+# Written to the working folder only. The original also copied this panel into the
+# main-figure folder, where nothing reads it.
+res_4A2 <- pr_dot_heatmap_clustered(
+  immune_kegg_go, gene_sets,
+  title = "Immune & Inflammation", subtitle = "KEGG + GO:BP, non-redundant",
+  max_pathways = 30, show_db_strip = TRUE, show_db_legend = TRUE,
+  protein_boost = protein_boost_gsea)
+pr_save_clustered(res_4A2, paste0("fig4_A2_immune_KEGG_GO_", script_name),
+                  dirs = FIG4_OUTPUT)
+
+pr_write_tables(res_4A2$clusters, res_4A2$data_pruned, FIG4_OUTPUT, "fig4_A2_redundancy")
+```
+
+# 7. Gene panels drawn from the marker sets as stored
+
+The renderer below is the original build_gene_heatmap() of the figure script, with its
+full parameter list, so the four calls run unchanged. The main script keeps a reduced
+version.
+
+```{r gene_panels_unused}
+build_gene_heatmap <- function(gene_groups, title, out_base,
+                               group_colors = NULL, keep_undetected = TRUE,
+                               fig_width = 4, preserve_order = FALSE,
+                               out_dir = NULL, out_data = NULL) {
+
+  # Optional overrides so a reworked panel can go to another folder without
+  # touching the originals. Defaults keep the previous behaviour.
+  if (is.null(out_dir))  out_dir  <- FIG4_OUTPUT
+  if (is.null(out_data)) out_data <- FIG4_DATA
+
+  # flatten groups, first group wins for shared genes
+  all_genes <- character(0); g2g <- character(0)
+  for (grp in names(gene_groups)) {
+    new_g <- setdiff(unique(gene_groups[[grp]]), names(g2g))
+    g2g[new_g] <- grp; all_genes <- c(all_genes, new_g)
+  }
+  all_genes <- unique(all_genes)
+
+  rna_layer <- function(res, sfx) {
+    res %>% dplyr::filter(gene_symbol %in% all_genes) %>%
+      dplyr::select(gene_symbol, log2FoldChange, padj) %>%
+      dplyr::distinct(gene_symbol, .keep_all = TRUE) %>%
+      dplyr::rename(!!paste0("log2FC_RNA_", sfx) := log2FoldChange,
+                    !!paste0("padj_RNA_", sfx)   := padj)
+  }
+  prot_layer <- function(res, sfx) {
+    if (is.null(res)) return(NULL)
+    gc <- intersect(c("gene_symbol","Gene","Gene.Symbol","SYMBOL"), names(res))[1]
+    lc <- intersect(c("logFC","log2FoldChange","log2FC"), names(res))[1]
+    if (is.na(gc) || is.na(lc)) return(NULL)
+    res %>% dplyr::rename(gene_symbol = !!sym(gc),
+                          !!paste0("log2FC_Prot_", sfx) := !!sym(lc)) %>%
+      dplyr::filter(gene_symbol %in% all_genes) %>%
+      dplyr::select(gene_symbol, !!paste0("log2FC_Prot_", sfx)) %>%
+      dplyr::distinct(gene_symbol, .keep_all = TRUE)
+  }
+
+  gd <- data.frame(gene_symbol = all_genes, stringsAsFactors = FALSE) %>%
+    dplyr::left_join(rna_layer(results_4yo, "4yo"), by = "gene_symbol") %>%
+    dplyr::left_join(rna_layer(results_8yo, "8yo"), by = "gene_symbol")
+  p4 <- prot_layer(prot_4yo, "4yo"); p8 <- prot_layer(prot_8yo, "8yo")
+  if (!is.null(p4)) gd <- dplyr::left_join(gd, p4, by = "gene_symbol")
+  if (!is.null(p8)) gd <- dplyr::left_join(gd, p8, by = "gene_symbol")
+
+  gd <- gd %>%
+    dplyr::mutate(Group = factor(g2g[gene_symbol], levels = names(gene_groups)))
+  if (preserve_order) {
+    # Keep the caller's exact within-group gene order
+    gd <- gd %>%
+      dplyr::mutate(.ord = match(gene_symbol, all_genes)) %>%
+      dplyr::arrange(Group, .ord) %>%
+      dplyr::select(-.ord)
+  } else {
+    gd <- gd %>% dplyr::arrange(Group, dplyr::desc(abs(log2FC_RNA_8yo)))
+  }
+
+  lfc_cols <- intersect(c("log2FC_RNA_4yo","log2FC_Prot_4yo","log2FC_RNA_8yo","log2FC_Prot_8yo"),
+                        names(gd))
+  if (!keep_undetected)
+    gd <- gd %>% dplyr::filter(rowSums(!is.na(dplyr::select(., dplyr::all_of(lfc_cols)))) > 0)
+
+  n_g <- nrow(gd)
+  cat("  [", title, "]", n_g, "genes,",
+      sum(!is.na(gd$log2FC_RNA_8yo)), "with 8y RNA\n")
+  if (n_g == 0) stop("No genes for the panel '", title, "'")
+
+  mat <- as.matrix(gd[, lfc_cols, drop = FALSE]); rownames(mat) <- gd$gene_symbol
+  lab <- c(log2FC_RNA_4yo = "RNA", log2FC_Prot_4yo = "Prot",
+           log2FC_RNA_8yo = "RNA", log2FC_Prot_8yo = "Prot")
+  colnames(mat) <- lab[lfc_cols]
+
+  sig <- matrix("", nrow(mat), ncol(mat)); rownames(sig) <- rownames(mat)
+  star <- function(p) ifelse(is.na(p), "",
+            ifelse(p < 0.001, "***", ifelse(p < 0.01, "**", ifelse(p < 0.05, "*", ""))))
+  if ("log2FC_RNA_4yo" %in% lfc_cols)
+    sig[, which(lfc_cols == "log2FC_RNA_4yo")] <- star(gd$padj_RNA_4yo)
+  if ("log2FC_RNA_8yo" %in% lfc_cols)
+    sig[, which(lfc_cols == "log2FC_RNA_8yo")] <- star(gd$padj_RNA_8yo)
+
+  col_fun   <- colorRamp2(c(-2, 0, 2), c("#4575B4", "#F5F5F5", "#D4786C"))
+  col_split <- factor(c("4y","4y","8y/7-8y","8y/7-8y")[seq_len(ncol(mat))],
+                      levels = c("4y","8y/7-8y"))
+  row_split <- gd$Group
+  if (is.null(group_colors)) {
+    pal <- c("#E41A1C","#377EB8","#4DAF4A","#984EA3","#FF7F00","#A65628","#666666")
+    group_colors <- setNames(pal[seq_along(levels(row_split))], levels(row_split))
+  }
+  # fixed cell for 11 pt gene names (HM_CELL_H_CM, _common_theme.R)
+  cell_h <- HM_CELL_H_CM
+
+  ht <- Heatmap(
+    mat, name = "log2FC", col = col_fun, na_col = "grey90",
+    cluster_rows = FALSE, row_split = row_split, row_title_rot = 0,
+    row_title_gp = gpar(fontsize = TEXT_PT, fontface = "bold"), row_gap = unit(1.5, "mm"),
+    show_row_names = TRUE, row_names_gp = gpar(fontsize = TEXT_PT), row_names_side = "left",
+    cluster_columns = FALSE, column_split = col_split,
+    column_title_gp = gpar(fontsize = TEXT_PT, fontface = "bold"), column_gap = unit(2, "mm"),
+    show_column_names = TRUE, column_names_side = "top",
+    column_names_gp = gpar(fontsize = TEXT_PT), column_names_rot = 0, column_names_centered = TRUE,
+    border = TRUE, border_gp = gpar(col = "grey60", lwd = 0.2),
+    rect_gp = gpar(col = "white", lwd = 0.3),
+    cell_fun = function(j, i, x, y, width, height, fill) {
+      if (!is.na(mat[i, j]) && sig[i, j] != "")
+        grid.text(sig[i, j], x, y, gp = gpar(fontsize = HM_STAR_PT, col = "black"))
+    },
+    width = unit(ncol(mat) * HM_COL_W_CM, "cm"), height = unit(n_g * cell_h, "cm"),
+    heatmap_legend_param = list(title = "log2FC\n(TgHD vs WT)",
+      title_gp = gpar(fontsize = TEXT_PT, fontface = "bold"), labels_gp = gpar(fontsize = TEXT_PT),
+      at = c(-2, -1, 0, 1, 2), legend_height = unit(3.5, "cm"), direction = "vertical"),
+    show_heatmap_legend = TRUE)
+
+  .da <- list(column_title = title,
+              column_title_gp = gpar(fontsize = TITLE_PT, fontface = "bold"),
+              heatmap_legend_side = "right",
+              padding = unit(c(2, 8, 4, 2), "mm"))
+  hm_save(ht,
+          base_name = paste0(out_base, "_", script_name),
+          dirs      = out_dir,
+          draw_args = .da)
+  do.call(draw, c(list(ht), .da))
+  write.csv(gd %>% dplyr::mutate(dplyr::across(where(is.numeric), ~round(., 4))),
+            file.path(out_data, paste0(out_base, "_", script_name, ".csv")), row.names = FALSE)
+  cat("  Saved:", out_base, "\n")
+  invisible(gd)
+}
+
+ms <- marker_genesets
+
+# Complement + fractalkine merged into one panel = the synaptic-pruning module
+# (complement supplies the "eat me" tag, fractalkine loss removes the brake).
+build_gene_heatmap(list("Complement"  = ms[["Complement_full_standard"]],
+                        "Fractalkine" = c("CX3CL1", "CX3CR1")),
+  "Synaptic-pruning signals (complement + fractalkine)", "fig4_C2_pruning",
+  c("Complement" = "#FF7F00", "Fractalkine" = "#4DAF4A"))
+
+# The T-cell set is a lineage plus effector panel, 11 of its 31 members have no match
+# in the pig annotation. The title does not claim infiltration.
+build_gene_heatmap(list("T cell" = ms[["Tcell_standard"]]),
+  "T-cell lineage and cytotoxic markers", "fig4_C3_tcell", c("T cell" = "#984EA3"))
+
+# The T-cell genes grouped into four functional groups with separators, grey
+# not-detected rows kept. The grouping is a proposal, easy to re-slot.
+tcell_groups <- list(
+  "TCR complex & co-receptors" = c("CD3D","CD3E","CD3G","CD247","TRAC","TRBC2","CD4","CD8A","CD8B"),
+  "Costimulation & surface"    = c("CD2","CD5","CD7","CD27","CD28","ICOS","CD44","PTPRC"),
+  "Cytotoxic effectors"        = c("GZMA","GZMB","GZMH","GZMK","PRF1","NKG7","KLRB1","KLRD1"),
+  "Cytokine sig. & lineage TF" = c("IL2RB","IL2RG","IL17A","FOXP3","GATA3","TBX21","RORC")
+)
+build_gene_heatmap(
+  tcell_groups, "T cell by function", "fig4_C3_tcell_grouped",
+  group_colors = c(
+    "TCR complex & co-receptors" = "#E41A1C",
+    "Costimulation & surface"    = "#FF7F00",
+    "Cytotoxic effectors"        = "#377EB8",
+    "Cytokine sig. & lineage TF" = "#984EA3"),
+  preserve_order = TRUE)
+
+# MHC-II + IFN merged into one panel = reactive microglia states.
+build_gene_heatmap(list("MHC-II" = ms[["Microglia_MHCII_standard"]],
+                        "IFN"    = ms[["Microglia_IFN_standard"]]),
+  "Reactive microglia states (MHC-II + IFN)", "fig4_S1_microglia_reactive",
+  c("MHC-II" = "#984EA3", "IFN" = "#E7298A"))
+```

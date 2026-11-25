@@ -1,0 +1,6 @@
+# Python dependencies of the figure compilers (10_compile/). Versions as used for the submission artwork.
+# Ghostscript is a system install, not a Python package.
+pypdf>=3.0
+reportlab>=4.0
+Pillow>=10.0
+# Ghostscript 10.x (gswin64c.exe on Windows, gs on Linux and macOS)

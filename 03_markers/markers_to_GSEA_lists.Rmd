@@ -1,0 +1,1490 @@
+---
+title: "markers_to_GSEA_lists"
+output: html_document
+---
+
+This script turns the merged striatal marker database (`260205_markers_with_omics.rds`,
+written by `91_add_omics_and_summaries.R`) into the tiered marker gene sets
+(`markers_sources/data/final/260209_marker_genesets.rds` and its metadata, GMT, CSV and
+TXT companions). The marker GSEA, the figure scripts and the tables read the copy of
+these sets shipped in `scripts_public/data/marker_genesets/` (`MARKER_SETS_RDS` in
+config.R), the sets as they were built for the manuscript. A rebuild against a newer
+Ensembl release than the one the database was built with (115) moves a handful of
+genes, the README lists them. The baseline check below compares a rebuild with the
+shipped sets. It filters the cell-type markers, scores
+every entry, builds 21 cell-type sets and 3 pathway sets at three tiers, applies the
+manual curation fixes, injects the curated immune and compartment add-on sets, and
+exports.
+
+# 1. Setup
+
+```{r setup, warning = TRUE, message = TRUE}
+knitr::opts_chunk$set(warning = TRUE, message = TRUE)
+
+## Shared configuration. Finds the project root and defines every folder.
+.config <- c("config.R", "../config.R", "../../config.R", "scripts_public/config.R")
+.config <- .config[file.exists(.config)][1]
+if (is.na(.config)) stop("config.R not found. Run from the project root or from scripts_public/.")
+source(.config)
+
+library(dplyr)
+library(tidyr)
+library(readr)
+library(stringr)
+
+# The two curated add-on scripts. Sourcing only defines their functions, each
+# script's own standalone rebuild is guarded by sys.nframe() == 0 and does not
+# fire here. Both source config.R and marker_db_io.R themselves.
+source(file.path(BASE_DIR, "scripts_public", "03_markers", "add_immune_marker_sets.R"))
+source(file.path(BASE_DIR, "scripts_public", "03_markers", "add_compartment_marker_sets.R"))
+
+# Folders. The merged database comes from 91_add_omics_and_summaries.R, the final
+# gene sets go to data/final/, where every consumer reads them.
+merged_path <- file.path(MARKERS_DIR, "data", "merged")
+final_dir   <- file.path(MARKERS_DIR, "data", "final")
+
+# Build route. The saved database can be produced two ways. The standalone route
+# (Rscript add_immune_marker_sets.R on an existing database) applies
+# apply_base_set_corrections() and drop_retired_sets() before injecting the
+# immune sets. This Rmd originally did not, so a full re-knit gave different
+# Astrocyte, Homeostatic_Astrocyte, A2, Microglia and M1 sets. The baseline check
+# below reports which route produced the file on disk and decides this value.
+# TRUE reproduces the standalone wrapper route, FALSE reproduces the plain Rmd
+# route (no corrections, no retired-set drop).
+APPLY_BASE_CORRECTIONS <- TRUE
+
+markers_db_path <- file.path(merged_path, "260205_markers_with_omics.rds")
+markers_db <- read_required(markers_db_path, producer = "03_markers/91_add_omics_and_summaries.R")
+
+# Every column the filters and the scoring read
+key_cols <- c("gene_symbol", "cell_class", "cell_type", "cell_subtype", "cell_sub_subtype",
+              "n_source_tables", "marker_confidence", "marker_specificity",
+              "detected_in_pig_rnaseq", "detected_in_pig_proteomics",
+              "pig_baseMean", "source_table_name")
+missing_cols <- base::setdiff(key_cols, names(markers_db))
+if (length(missing_cols) > 0) {
+  stop("markers_db is missing the column(s) ", paste(missing_cols, collapse = ", "),
+       ". It is written by 03_markers/91_add_omics_and_summaries.R.")
+}
+
+message("Loaded ", basename(markers_db_path), ": ", nrow(markers_db), " entries, ",
+        n_distinct(markers_db$gene_symbol), " unique genes, ",
+        n_distinct(markers_db$source_table_name), " source tables, ",
+        sum(markers_db$detected_in_pig_rnaseq, na.rm = TRUE), " entries detected in pig RNA-seq")
+```
+
+# 2. Baseline check of the existing marker database
+
+```{r baseline_check}
+# Reads the database already on disk, if there is one, and reports per set the
+# gene count, the metadata gene count, and whether the base-set corrections of
+# add_immune_marker_sets.R are present. Corrections present means the file was
+# last written by the standalone wrapper route and APPLY_BASE_CORRECTIONS must be
+# TRUE to reproduce it. Corrections absent means the plain Rmd route wrote it.
+# The order of the last names is printed too, because the add-on injection moves
+# a replaced set to the end of the list and the GMT follows that order.
+# Nothing downstream in this script uses what this chunk reads.
+
+if (!file.exists(MARKER_SETS_RDS)) {
+  message("No existing marker database at ", MARKER_SETS_RDS,
+          ", the baseline check has nothing to compare. APPLY_BASE_CORRECTIONS = ",
+          APPLY_BASE_CORRECTIONS, " decides the route of this build.")
+} else {
+  baseline_sets <- readRDS(MARKER_SETS_RDS)
+  baseline_meta <- read_required(MARKER_META_RDS, producer = "markers_to_GSEA_lists.Rmd")
+  baseline_meta <- as.data.frame(baseline_meta, stringsAsFactors = FALSE)
+
+  baseline_counts <- data.frame(
+    set_name = names(baseline_sets),
+    n_genes  = vapply(baseline_sets, length, integer(1)),
+    n_meta   = baseline_meta$n_genes[match(names(baseline_sets), baseline_meta$set_name)],
+    stringsAsFactors = FALSE)
+  baseline_counts$meta_matches <- baseline_counts$n_genes == baseline_counts$n_meta
+  rownames(baseline_counts) <- NULL
+  print(baseline_counts)
+
+  corr <- .base_set_corrections()
+  checks <- list()
+  for (g in names(corr$remove)) {
+    for (s in corr$remove[[g]]) {
+      checks[[length(checks) + 1]] <- data.frame(
+        set_name = s, gene = g, expected = "absent",
+        set_exists = !is.null(baseline_sets[[s]]),
+        correction_present = !is.null(baseline_sets[[s]]) && !(g %in% baseline_sets[[s]]),
+        stringsAsFactors = FALSE)
+    }
+  }
+  for (g in names(corr$add)) {
+    for (s in corr$add[[g]]) {
+      checks[[length(checks) + 1]] <- data.frame(
+        set_name = s, gene = g, expected = "present",
+        set_exists = !is.null(baseline_sets[[s]]),
+        correction_present = !is.null(baseline_sets[[s]]) && (g %in% baseline_sets[[s]]),
+        stringsAsFactors = FALSE)
+    }
+  }
+  checks <- do.call(rbind, checks)
+  print(checks)
+
+  retired_present <- base::intersect(.retired_sets(), names(baseline_sets))
+  immune_present  <- paste0(names(.immune_set_definitions()), "_standard") %in% names(baseline_sets)
+  compartment_present <- paste0(names(.compartment_set_definitions()), "_standard") %in% names(baseline_sets)
+
+  n_corr <- sum(checks$correction_present)
+  verdict <- if (n_corr == nrow(checks)) {
+    "all base corrections present: the file on disk came from the standalone wrapper route, APPLY_BASE_CORRECTIONS should be TRUE"
+  } else if (n_corr == 0) {
+    "no base correction present: the file on disk came from the plain Rmd route, APPLY_BASE_CORRECTIONS should be FALSE"
+  } else {
+    "base corrections partly present, inspect the table above before choosing APPLY_BASE_CORRECTIONS"
+  }
+  message("Baseline ", basename(MARKER_SETS_RDS), ": ", length(baseline_sets), " sets, ",
+          n_corr, " of ", nrow(checks), " base corrections present, ",
+          length(retired_present), " retired set(s) still present, ",
+          sum(immune_present), " of ", length(immune_present), " immune sets, ",
+          sum(compartment_present), " of ", length(compartment_present), " compartment sets, ",
+          sum(!baseline_counts$meta_matches, na.rm = TRUE), " set(s) whose metadata n_genes differs from the gene count")
+  message("Verdict: ", verdict)
+  message("Last 12 set names on disk (the add-on order): ",
+          paste(tail(names(baseline_sets), 12), collapse = ", "))
+  if (APPLY_BASE_CORRECTIONS != (n_corr == nrow(checks))) {
+    warning("APPLY_BASE_CORRECTIONS = ", APPLY_BASE_CORRECTIONS,
+            " does not match the route the baseline check found. The export will differ from the file on disk.")
+  }
+}
+```
+
+# 3. Filter the marker database
+
+```{r filter_markers}
+# Four filters on the cell-type markers, then the pathway markers are added back.
+#
+#   1. Exclude problematic source tables (high conflict rates, TF networks)
+#   2. Remove within-source conflicts (gene assigned to multiple cell types by same source)
+#   3. For remaining cross-source conflicts, keep only primary cell type assignment
+#   4. Require detection in pig RNA-seq
+#
+# EXCEPTION: Pathway markers (cell_class = "Pathway") BYPASS ALL FILTERS
+#   - Pathway markers go directly to gene lists without filtering
+#   - Rationale: DNA repair, heat-shock proteins and the OVT73 sheep panel are
+#     functional or cross-species gene sets, not cell-type markers, so conflict
+#     resolution does not apply
+#
+# The set formerly called Urea_metabolism is OVT73_sheep_panel. Its 23 genes are
+# Handley et al. 2017 (PMID 29203660) Table S1, validated by NanoString in OVT73
+# HD sheep striatum. They are a cross-species HD sheep panel, NOT urea cycle
+# genes: the set contains no CPS1, OTC, ASS1, ASL, ARG1, ARG2 or NAGS, and only
+# SLC14A1, RHCG, CBS and AVPR1A are urea- or ammonia-adjacent. The provenance is
+# good, only the label was wrong.
+#
+# INPUT: markers_db (loaded in setup)
+# OUTPUT: markers_filtered (clean database for scoring and gene set creation)
+
+# ---- Step 0. Separate the pathway markers, they bypass the filters ----
+pathway_markers <- markers_db %>%
+  filter(cell_class == "Pathway")
+
+celltype_markers <- markers_db %>%
+  filter(cell_class != "Pathway" | is.na(cell_class))
+
+if (nrow(pathway_markers) == 0) {
+  stop("No rows with cell_class == 'Pathway' in ", basename(markers_db_path),
+       ". The pathway sets (DNA_repair, Proteostasis, OVT73_sheep_panel) are built by ",
+       "03_markers/11_pathway_sets.R and merged by 90_merge_marker_tables.R, and fig5 reads ",
+       "DNA_repair_standard from this script's output.")
+}
+
+pathway_summary <- pathway_markers %>%
+  count(cell_type, name = "n_genes") %>%
+  arrange(desc(n_genes))
+print(pathway_summary, n = Inf)
+message("Pathway markers bypassing the filters: ", nrow(pathway_markers), " entries, ",
+        n_distinct(pathway_markers$gene_symbol), " genes. Cell-type markers entering the filters: ",
+        nrow(celltype_markers), " entries, ", n_distinct(celltype_markers$gene_symbol), " genes")
+
+# Initialize filtered database with CELL-TYPE markers only
+markers_filtered <- celltype_markers
+
+# ---- Filter 1. Exclude problematic source tables ----
+# These have very high conflict rates or are not cell-type-specific markers
+sources_to_exclude <- c(
+  # High conflict rate sources (>80% of genes have cell type conflicts)
+  "malaiya2021_s2_genie3_tfs",    # 82.6% conflict - TFs are broadly expressed, not markers
+  "khakh2025_main",               # 91.7% conflict - small source, mostly conflicted
+  "soto2023_main"                 # 91.3% conflict - small source, mostly conflicted
+)
+# Two further sources were considered for exclusion and kept: anderson2023_main
+# (80.6% conflict, but useful for MSN development) and malaiya2021_main_text_manual
+# (53.8% conflict, manually curated). malaiya2021_s1_marker_genes (38.5% conflict,
+# the largest source) is kept as well, its within-source conflicts are handled by
+# Filter 2 rather than by excluding the source entirely.
+
+n_before <- nrow(markers_filtered)
+markers_filtered <- markers_filtered %>%
+  filter(!source_table_name %in% sources_to_exclude)
+message("Filter 1 (source exclusion): removed ", n_before - nrow(markers_filtered),
+        " entries, ", nrow(markers_filtered), " remain")
+
+# ---- Filter 2. Remove within-source conflicts ----
+# Some sources assign the same gene to multiple cell types. Every entry of such a
+# gene from that source is removed.
+within_source_conflicts <- markers_filtered %>%
+  group_by(source_table_name, gene_symbol) %>%
+  summarize(
+    n_celltypes = n_distinct(cell_type),
+    celltypes = paste(sort(unique(cell_type)), collapse = " | "),
+    .groups = "drop"
+  ) %>%
+  filter(n_celltypes > 1)
+
+# Create removal key
+removal_key <- within_source_conflicts %>%
+  select(source_table_name, gene_symbol)
+
+n_before <- nrow(markers_filtered)
+markers_filtered <- markers_filtered %>%
+  anti_join(removal_key, by = c("source_table_name", "gene_symbol"))
+message("Filter 2 (within-source conflicts): ", nrow(within_source_conflicts),
+        " gene-source pairs, removed ", n_before - nrow(markers_filtered), " entries, ",
+        nrow(markers_filtered), " remain, ", n_distinct(markers_filtered$gene_symbol), " unique genes")
+
+# ---- Filter 3. Resolve cross-source conflicts (primary cell type rule) ----
+# After Filter 2, some genes still appear in multiple cell types across different
+# sources. For each gene, only entries for its PRIMARY cell type are kept.
+# Primary = cell type with most entries, then highest max confidence, then most
+# sources (priority_score below).
+genes_multi_celltype <- markers_filtered %>%
+  group_by(gene_symbol) %>%
+  summarize(
+    n_celltypes = n_distinct(cell_type),
+    .groups = "drop"
+  ) %>%
+  filter(n_celltypes > 1)
+
+if (nrow(genes_multi_celltype) > 0) {
+
+  # Define confidence ranking
+  confidence_rank <- c("Canonical" = 4, "Validated" = 3, "Computational" = 2, "Putative" = 1)
+
+  # For each gene, determine primary cell type
+  gene_primary_celltype <- markers_filtered %>%
+    mutate(
+      conf_score = confidence_rank[marker_confidence],
+      conf_score = ifelse(is.na(conf_score), 0, conf_score)
+    ) %>%
+    group_by(gene_symbol, cell_type) %>%
+    summarize(
+      n_entries = n(),
+      max_confidence = max(conf_score, na.rm = TRUE),
+      n_sources = n_distinct(source_table_name),
+      .groups = "drop"
+    ) %>%
+    # Score: prioritize by n_entries, then by confidence, then by n_sources
+    mutate(
+      priority_score = n_entries * 10 + max_confidence * 2 + n_sources
+    ) %>%
+    group_by(gene_symbol) %>%
+    slice_max(priority_score, n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    select(gene_symbol, primary_cell_type = cell_type)
+
+  # Apply filter - keep only entries matching primary cell type
+  n_before <- nrow(markers_filtered)
+
+  markers_filtered <- markers_filtered %>%
+    left_join(gene_primary_celltype, by = "gene_symbol") %>%
+    filter(is.na(primary_cell_type) | cell_type == primary_cell_type) %>%
+    select(-primary_cell_type)
+
+  message("Filter 3 (primary cell type): ", nrow(genes_multi_celltype),
+          " genes in several cell types, removed ", n_before - nrow(markers_filtered),
+          " entries, ", nrow(markers_filtered), " remain, ",
+          n_distinct(markers_filtered$gene_symbol), " unique genes")
+
+} else {
+  message("Filter 3 (primary cell type): no cross-source conflicts to resolve")
+}
+
+# ---- Filter 4. Require detection in pig RNA-seq ----
+# Markers not detected in pig striatum cannot contribute to GSEA.
+n_before <- nrow(markers_filtered)
+genes_before <- n_distinct(markers_filtered$gene_symbol)
+
+markers_filtered <- markers_filtered %>%
+  filter(detected_in_pig_rnaseq == TRUE)
+
+message("Filter 4 (detected in pig RNA-seq): removed ", n_before - nrow(markers_filtered),
+        " entries and ", genes_before - n_distinct(markers_filtered$gene_symbol), " genes, ",
+        nrow(markers_filtered), " entries remain, ", n_distinct(markers_filtered$gene_symbol), " unique genes")
+
+# ---- Step 5. Recombine with the unfiltered pathway markers ----
+markers_filtered <- bind_rows(
+  markers_filtered,
+  pathway_markers
+)
+
+# ---- Verification. Cell-type genes left in more than one cell type ----
+# Filter 3 is designed to make this zero. The merged database leaves two genes with
+# two cell types (they are printed below with a warning), and the gene sets of the
+# manuscript were built with both assignments kept, so this check reports and does not
+# stop. Pathway markers are exempt from this check.
+remaining_conflicts <- markers_filtered %>%
+  filter(cell_class != "Pathway" | is.na(cell_class)) %>%
+  group_by(gene_symbol) %>%
+  summarize(
+    n_celltypes = n_distinct(cell_type),
+    celltypes = paste(sort(unique(cell_type)), collapse = " | "),
+    .groups = "drop"
+  ) %>%
+  filter(n_celltypes > 1)
+
+if (nrow(remaining_conflicts) > 0) {
+  print(remaining_conflicts %>% head(20), n = 20)
+  warning(nrow(remaining_conflicts), " cell-type gene(s) still assigned to more than one ",
+          "cell type after Filter 3: ",
+          paste(sprintf("%s (%s)", remaining_conflicts$gene_symbol, remaining_conflicts$celltypes),
+                collapse = ", "),
+          ". Both assignments are kept, as in the gene sets the manuscript used.",
+          call. = FALSE)
+}
+
+# Subtype variation within a cell type is allowed (a gene can mark both D1 and D2 MSNs)
+subtype_variation <- markers_filtered %>%
+  filter(!is.na(cell_subtype), cell_subtype != "") %>%
+  group_by(gene_symbol, cell_type) %>%
+  summarize(
+    n_subtypes = n_distinct(cell_subtype),
+    subtypes = paste(sort(unique(cell_subtype)), collapse = " | "),
+    .groups = "drop"
+  ) %>%
+  filter(n_subtypes > 1)
+
+message("Filtering done: ", nrow(markers_db), " entries in, ", nrow(markers_filtered), " out (",
+        sum(markers_filtered$cell_class != "Pathway", na.rm = TRUE), " cell-type entries, ",
+        sum(markers_filtered$cell_class == "Pathway", na.rm = TRUE), " pathway entries), ",
+        n_distinct(markers_filtered$gene_symbol), " unique genes. ",
+        nrow(remaining_conflicts), " cell-type gene(s) in more than one cell type (kept), ",
+        nrow(subtype_variation), " genes in several subtypes of one cell type (allowed)")
+```
+
+# 4. Composite marker scoring
+
+```{r composite_marker_scoring}
+# Adds a composite confidence score to every entry of markers_filtered. Five
+# components, summed (theoretical range -1 to 17):
+#   1. Citation frequency (n_source_tables): >= 4 sources 4, 3 sources 3,
+#      2 sources 2, 1 source 1
+#   2. Marker specificity: Top5 4, Top10 3, Top20 2, Top50 1, Enriched 0
+#   3. Marker confidence: Canonical 4, Validated 3, Computational 1, Putative 0
+#   4. Expression level in pig striatum, pig_baseMean quartiles of the detected
+#      genes: Q4 3, Q3 2, Q2 1, Q1 0, not detected -1
+#   5. Detection status: RNA-seq and proteomics 2, one of them 1, neither 0
+#
+# Why these weights. Canonical markers (DRD1, DRD2, CHAT and the like) are
+# definitional, so confidence is weighted heavily and the gap between Validated
+# (3) and Computational (1) is deliberate, experimental validation matters. Top5
+# markers from single-cell studies are more informative than Enriched markers,
+# which can be expressed in several cell types. The -1 for a marker not detected
+# in pig striatum nudges the score toward genes that can be measured here. After
+# Filter 4 it can only hit Pathway rows, because every undetected cell-type row
+# has already been removed.
+#
+# The expression quartiles are computed on the detected genes of the unfiltered
+# markers_db, not of markers_filtered.
+#
+# OUTPUT: markers_scored, saved as 260206_markers_scored.{rds,csv}
+
+# ---- Expression quartiles from the detected genes ----
+detected_baseMean <- markers_db$pig_baseMean[markers_db$detected_in_pig_rnaseq == TRUE &
+                                              !is.na(markers_db$pig_baseMean)]
+
+if (length(detected_baseMean) == 0) {
+  stop("No detected gene in ", basename(markers_db_path), " has a pig_baseMean value, ",
+       "so the expression quartiles cannot be computed. The column is filled by ",
+       "03_markers/91_add_omics_and_summaries.R from the RNA-seq results.")
+}
+expr_quartiles <- quantile(detected_baseMean, probs = c(0.25, 0.50, 0.75), na.rm = TRUE)
+message("Expression quartiles from ", length(detected_baseMean), " detected genes: Q1 < ",
+        round(expr_quartiles[1], 1), ", Q2 to ", round(expr_quartiles[2], 1), ", Q3 to ",
+        round(expr_quartiles[3], 1), ", Q4 above")
+
+# ---- Composite score ----
+markers_scored <- markers_filtered %>%
+  mutate(
+    # --- Component 1: Citation frequency ---
+    score_citation = case_when(
+      n_source_tables >= 4 ~ 4L,
+      n_source_tables == 3 ~ 3L,
+      n_source_tables == 2 ~ 2L,
+      n_source_tables == 1 ~ 1L,
+      TRUE ~ 0L
+    ),
+
+    # --- Component 2: Marker specificity ---
+    score_specificity = case_when(
+      marker_specificity == "Top5"     ~ 4L,
+      marker_specificity == "Top10"    ~ 3L,
+      marker_specificity == "Top20"    ~ 2L,
+      marker_specificity == "Top50"    ~ 1L,
+      marker_specificity == "Enriched" ~ 0L,
+      TRUE ~ 0L
+    ),
+
+    # --- Component 3: Marker confidence ---
+    score_confidence = case_when(
+      marker_confidence == "Canonical"     ~ 4L,
+      marker_confidence == "Validated"     ~ 3L,
+      marker_confidence == "Computational" ~ 1L,
+      marker_confidence == "Putative"      ~ 0L,
+      TRUE ~ 0L
+    ),
+
+    # --- Component 4: Expression level ---
+    score_expression = case_when(
+      !detected_in_pig_rnaseq | is.na(detected_in_pig_rnaseq) ~ -1L,  # penalty for not detected
+      pig_baseMean >= expr_quartiles[3] ~ 3L,  # Q4
+      pig_baseMean >= expr_quartiles[2] ~ 2L,  # Q3
+      pig_baseMean >= expr_quartiles[1] ~ 1L,  # Q2
+      TRUE ~ 0L                                 # Q1
+    ),
+
+    # --- Component 5: Detection status ---
+    score_detection = case_when(
+      detected_in_pig_rnaseq & detected_in_pig_proteomics ~ 2L,
+      detected_in_pig_rnaseq ~ 1L,
+      detected_in_pig_proteomics ~ 1L,
+      TRUE ~ 0L
+    ),
+
+    # --- COMPOSITE SCORE ---
+    composite_score = score_citation + score_specificity + score_confidence +
+                      score_expression + score_detection
+  )
+
+# Score frequency table
+score_freq <- markers_scored %>%
+  count(composite_score) %>%
+  arrange(desc(composite_score)) %>%
+  mutate(
+    cumulative_n = cumsum(n),
+    cumulative_pct = round(100 * cumulative_n / sum(n), 1)
+  )
+print(score_freq, n = Inf)
+
+# Unique genes per cell type at the tier thresholds used in the next chunk
+celltype_thresholds <- markers_scored %>%
+  group_by(cell_type) %>%
+  summarize(
+    total_genes = n_distinct(gene_symbol),
+    genes_score_10plus = n_distinct(gene_symbol[composite_score >= 10]),
+    genes_score_8plus = n_distinct(gene_symbol[composite_score >= 8]),
+    genes_score_6plus = n_distinct(gene_symbol[composite_score >= 6]),
+    genes_score_4plus = n_distinct(gene_symbol[composite_score >= 4]),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(total_genes))
+
+print(celltype_thresholds, n = Inf)
+
+# ---- Save the scored database ----
+saveRDS(markers_scored, file.path(merged_path, "260206_markers_scored.rds"))
+write_csv(markers_scored, file.path(merged_path, "260206_markers_scored.csv"))
+message("Scored ", nrow(markers_scored), " entries (composite_score ",
+        min(markers_scored$composite_score, na.rm = TRUE), " to ",
+        max(markers_scored$composite_score, na.rm = TRUE), "), wrote 260206_markers_scored.rds and .csv to ",
+        merged_path)
+```
+
+# 5. Build tiered marker gene sets
+
+```{r build_marker_genesets}
+# Creates gene sets at three confidence tiers from markers_scored.
+#
+# TIER STRUCTURE:
+#   Core:     15-25 genes  | Score >= 10 | High-confidence canonical markers
+#   Standard: 40-60 genes  | Score >= 8  | Validated + well-cited markers
+#   Extended: 80-120 genes | Score >= 6  | Broader coverage, discovery tier
+#
+# GENE SET CATEGORIES:
+#   1.   Cell Type Level (MSN, Interneuron_all, Astrocyte, Microglia, Oligodendrocyte)
+#   1.5  Reactive gliosis subtypes (homeostatic, pan-reactive, A1, A2 astrocytes,
+#        homeostatic, M1, M2 microglia)
+#   2.   MSN Subtypes (D1, D2, Eccentric)
+#   3.   Interneuron Subtypes (Chat+, Pvalb+, SST+)
+#   4.   Pathway sets (DNA_repair, Proteostasis, OVT73_sheep_panel), same genes
+#        in every tier
+#
+# DECISIONS:
+#   - Interneurons: Both pooled (Interneuron_all) AND subtypes
+#   - MSN: Both pooled (MSN_all) AND subtypes (D1, D2)
+#   - Canonical markers: Appear in BOTH cell type AND subtype sets
+#   - Genes are ranked by their maximum composite score across all entries, so a
+#     gene cited by several sources gets credit for its best score. Within each
+#     tier, genes are taken top-down by score until the cap is reached.
+#
+# The order in which the sets are added is the order of names(marker_genesets)
+# and of the GMT lines, so it must not change.
+#
+# OUTPUT: marker_genesets (named list of gene vectors), geneset_metadata
+
+# ============================================================================
+# HELPER FUNCTION: Extract genes by tier
+# ============================================================================
+
+extract_tier_genes <- function(data,
+                                core_threshold = 10,
+                                standard_threshold = 8,
+                                extended_threshold = 6,
+                                core_max = 25,
+                                standard_max = 60,
+                                extended_max = 120) {
+
+
+  # Get unique genes at each threshold, sorted by score
+  genes_ranked <- data %>%
+    group_by(gene_symbol) %>%
+    summarize(
+      max_score = max(composite_score, na.rm = TRUE),
+      n_entries = n(),
+      .groups = "drop"
+    ) %>%
+    arrange(desc(max_score), desc(n_entries))
+
+  # Core: Score >= 10, take top genes up to max
+  core_genes <- genes_ranked %>%
+    filter(max_score >= core_threshold) %>%
+    slice_head(n = core_max) %>%
+    pull(gene_symbol)
+
+ # Standard: Score >= 8, take top genes up to max
+  standard_genes <- genes_ranked %>%
+    filter(max_score >= standard_threshold) %>%
+    slice_head(n = standard_max) %>%
+    pull(gene_symbol)
+
+  # Extended: Score >= 6, take top genes up to max
+  extended_genes <- genes_ranked %>%
+    filter(max_score >= extended_threshold) %>%
+    slice_head(n = extended_max) %>%
+    pull(gene_symbol)
+
+  list(
+    core = core_genes,
+    standard = standard_genes,
+    extended = extended_genes,
+    # Also store counts at each threshold (before max cap)
+    n_available_core = sum(genes_ranked$max_score >= core_threshold),
+    n_available_standard = sum(genes_ranked$max_score >= standard_threshold),
+    n_available_extended = sum(genes_ranked$max_score >= extended_threshold)
+  )
+}
+
+# ============================================================================
+# INITIALIZE STORAGE
+# ============================================================================
+
+# Store all gene sets in a structured list
+marker_genesets <- list()
+
+# Track metadata for each set
+geneset_metadata <- tibble(
+  set_name = character(),
+  category = character(),
+  tier = character(),
+  n_genes = integer(),
+  n_available = integer(),
+  capped = logical(),
+  description = character()
+)
+
+# Helper to add a gene set with metadata. Writes to the two objects above in
+# the global environment, so this chunk cannot be wrapped in a function.
+add_geneset <- function(name, category, tier, genes, n_available, description) {
+
+  # Add to global list
+  marker_genesets[[paste0(name, "_", tier)]] <<- genes
+
+  # Add metadata
+  geneset_metadata <<- geneset_metadata %>%
+    add_row(
+      set_name = paste0(name, "_", tier),
+      category = category,
+      tier = tier,
+      n_genes = length(genes),
+      n_available = n_available,
+      capped = length(genes) < n_available,
+      description = description
+    )
+}
+
+# A subtype filter that matches no row would silently drop a whole set and its
+# three tiers. Every set below is read by name downstream, so that is an error.
+require_rows <- function(data, set_name) {
+  if (nrow(data) == 0) {
+    stop("No rows in markers_scored for the set ", set_name,
+         ". Check the cell_type, cell_subtype and cell_sub_subtype strings that ",
+         "the 03_markers source scripts write for it.")
+  }
+  invisible(data)
+}
+
+# ============================================================================
+# CATEGORY 1: CELL TYPE LEVEL
+# ============================================================================
+
+# -----------------------------------------------------------------------------
+# 1.1 MSN_all (pooled - includes generic + D1 + D2 + Eccentric)
+# -----------------------------------------------------------------------------
+
+msn_all_data <- markers_scored %>%
+  filter(cell_type == "MSN")
+require_rows(msn_all_data, "MSN_all")
+
+msn_all_tiers <- extract_tier_genes(msn_all_data)
+
+add_geneset("MSN_all", "Cell_Type", "core",
+            msn_all_tiers$core, msn_all_tiers$n_available_core,
+            "All MSN markers (D1 + D2 + Eccentric + generic)")
+add_geneset("MSN_all", "Cell_Type", "standard",
+            msn_all_tiers$standard, msn_all_tiers$n_available_standard,
+            "All MSN markers (D1 + D2 + Eccentric + generic)")
+add_geneset("MSN_all", "Cell_Type", "extended",
+            msn_all_tiers$extended, msn_all_tiers$n_available_extended,
+            "All MSN markers (D1 + D2 + Eccentric + generic)")
+
+# -----------------------------------------------------------------------------
+# 1.2 Interneuron_all (pooled - all interneuron subtypes)
+# -----------------------------------------------------------------------------
+
+interneuron_all_data <- markers_scored %>%
+  filter(cell_type == "Interneuron")
+require_rows(interneuron_all_data, "Interneuron_all")
+
+interneuron_all_tiers <- extract_tier_genes(interneuron_all_data)
+
+add_geneset("Interneuron_all", "Cell_Type", "core",
+            interneuron_all_tiers$core, interneuron_all_tiers$n_available_core,
+            "All interneuron markers (Chat+ + Pvalb+ + SST+ + others)")
+add_geneset("Interneuron_all", "Cell_Type", "standard",
+            interneuron_all_tiers$standard, interneuron_all_tiers$n_available_standard,
+            "All interneuron markers (Chat+ + Pvalb+ + SST+ + others)")
+add_geneset("Interneuron_all", "Cell_Type", "extended",
+            interneuron_all_tiers$extended, interneuron_all_tiers$n_available_extended,
+            "All interneuron markers (Chat+ + Pvalb+ + SST+ + others)")
+
+# -----------------------------------------------------------------------------
+# 1.3 Astrocyte (generic - skip activation states)
+# -----------------------------------------------------------------------------
+
+astrocyte_data <- markers_scored %>%
+  filter(cell_type == "Astrocyte")
+require_rows(astrocyte_data, "Astrocyte")
+
+astrocyte_tiers <- extract_tier_genes(astrocyte_data)
+
+add_geneset("Astrocyte", "Cell_Type", "core",
+            astrocyte_tiers$core, astrocyte_tiers$n_available_core,
+            "Astrocyte markers (generic, activation states too sparse)")
+add_geneset("Astrocyte", "Cell_Type", "standard",
+            astrocyte_tiers$standard, astrocyte_tiers$n_available_standard,
+            "Astrocyte markers (generic, activation states too sparse)")
+add_geneset("Astrocyte", "Cell_Type", "extended",
+            astrocyte_tiers$extended, astrocyte_tiers$n_available_extended,
+            "Astrocyte markers (generic, activation states too sparse)")
+
+# -----------------------------------------------------------------------------
+# 1.4 Microglia (generic - skip M1/M2 states)
+# -----------------------------------------------------------------------------
+
+microglia_data <- markers_scored %>%
+  filter(cell_type == "Microglia")
+require_rows(microglia_data, "Microglia")
+
+microglia_tiers <- extract_tier_genes(microglia_data)
+
+add_geneset("Microglia", "Cell_Type", "core",
+            microglia_tiers$core, microglia_tiers$n_available_core,
+            "Microglia markers (generic, M1/M2 states too sparse)")
+add_geneset("Microglia", "Cell_Type", "standard",
+            microglia_tiers$standard, microglia_tiers$n_available_standard,
+            "Microglia markers (generic, M1/M2 states too sparse)")
+add_geneset("Microglia", "Cell_Type", "extended",
+            microglia_tiers$extended, microglia_tiers$n_available_extended,
+            "Microglia markers (generic, M1/M2 states too sparse)")
+
+# -----------------------------------------------------------------------------
+# 1.5 Oligodendrocyte (generic)
+# -----------------------------------------------------------------------------
+
+oligo_data <- markers_scored %>%
+  filter(cell_type == "Oligodendrocyte")
+require_rows(oligo_data, "Oligodendrocyte")
+
+oligo_tiers <- extract_tier_genes(oligo_data)
+
+add_geneset("Oligodendrocyte", "Cell_Type", "core",
+            oligo_tiers$core, oligo_tiers$n_available_core,
+            "Oligodendrocyte markers (mature + myelinating)")
+add_geneset("Oligodendrocyte", "Cell_Type", "standard",
+            oligo_tiers$standard, oligo_tiers$n_available_standard,
+            "Oligodendrocyte markers (mature + myelinating)")
+add_geneset("Oligodendrocyte", "Cell_Type", "extended",
+            oligo_tiers$extended, oligo_tiers$n_available_extended,
+            "Oligodendrocyte markers (mature + myelinating)")
+
+# =============================================================================
+# CATEGORY 1.5: REACTIVE GLIOSIS SUBTYPES
+# =============================================================================
+# HD relevance: Liddelow 2017 showed 30-60% of GFAP+ astrocytes in HD caudate
+# are C3+ (A1 neurotoxic phenotype). Testing these signatures can reveal
+# whether neuroinflammation is present in the TgHD minipig model.
+# The reactive sets are small, so they use relaxed thresholds (6/4/2) and caps.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 1.5.1 Homeostatic Astrocyte (non-reactive baseline)
+# These are astrocyte markers that are NOT specific to reactive states
+# Useful as control comparison for reactive signatures
+# -----------------------------------------------------------------------------
+
+# Get all astrocyte markers, EXCLUDING reactive subtypes
+homeostatic_astro_data <- markers_scored %>%
+  filter(cell_type == "Astrocyte") %>%
+  filter(is.na(cell_subtype) |
+         !grepl("reactive|A1|A2|neurotoxic|neuroprotective", cell_subtype, ignore.case = TRUE))
+require_rows(homeostatic_astro_data, "Homeostatic_Astrocyte")
+
+homeostatic_astro_tiers <- extract_tier_genes(homeostatic_astro_data)
+
+add_geneset("Homeostatic_Astrocyte", "Glia_Subtype", "core",
+            homeostatic_astro_tiers$core, homeostatic_astro_tiers$n_available_core,
+            "Homeostatic astrocyte markers (non-reactive state)")
+add_geneset("Homeostatic_Astrocyte", "Glia_Subtype", "standard",
+            homeostatic_astro_tiers$standard, homeostatic_astro_tiers$n_available_standard,
+            "Homeostatic astrocyte markers (non-reactive state)")
+add_geneset("Homeostatic_Astrocyte", "Glia_Subtype", "extended",
+            homeostatic_astro_tiers$extended, homeostatic_astro_tiers$n_available_extended,
+            "Homeostatic astrocyte markers (non-reactive state)")
+
+# -----------------------------------------------------------------------------
+# 1.5.2 Pan-Reactive Astrocyte
+# Markers upregulated in BOTH LPS (neuroinflammation) and ischemia
+# Source: Liddelow 2017 Figure 1a, Zamanian 2012
+# -----------------------------------------------------------------------------
+
+# Several subtype spellings are accepted
+pan_reactive_data <- markers_scored %>%
+  filter(cell_type == "Astrocyte") %>%
+  filter(
+    cell_subtype %in% c("Pan-reactive astrocyte", "Reactive", "Pan-reactive",
+                        "pan-reactive", "Pan reactive", "Reactive astrocyte") |
+    cell_sub_subtype %in% c("Pan-reactive", "pan-reactive")
+  )
+require_rows(pan_reactive_data, "Pan_Reactive_Astrocyte")
+
+# For small sets, use relaxed thresholds
+pan_reactive_tiers <- extract_tier_genes(pan_reactive_data,
+                                          core_threshold = 6,
+                                          standard_threshold = 4,
+                                          extended_threshold = 2,
+                                          core_max = 15,
+                                          standard_max = 30,
+                                          extended_max = 50)
+
+add_geneset("Pan_Reactive_Astrocyte", "Glia_Subtype", "core",
+            pan_reactive_tiers$core, pan_reactive_tiers$n_available_core,
+            "Pan-reactive astrocyte markers (shared by A1 and A2; Liddelow 2017)")
+add_geneset("Pan_Reactive_Astrocyte", "Glia_Subtype", "standard",
+            pan_reactive_tiers$standard, pan_reactive_tiers$n_available_standard,
+            "Pan-reactive astrocyte markers (shared by A1 and A2; Liddelow 2017)")
+add_geneset("Pan_Reactive_Astrocyte", "Glia_Subtype", "extended",
+            pan_reactive_tiers$extended, pan_reactive_tiers$n_available_extended,
+            "Pan-reactive astrocyte markers (shared by A1 and A2; Liddelow 2017)")
+
+# -----------------------------------------------------------------------------
+# 1.5.3 A1 Neurotoxic Astrocyte
+# LPS/neuroinflammation-induced, neurotoxic phenotype
+# KEY MARKER: C3 (30-60% of astrocytes in HD caudate are C3+)
+# Source: Liddelow 2017
+# -----------------------------------------------------------------------------
+
+a1_data <- markers_scored %>%
+  filter(cell_type == "Astrocyte") %>%
+  filter(
+    cell_subtype %in% c("A1 neurotoxic astrocyte", "A1 neurotoxic", "A1", "A1-like",
+                        "Neurotoxic", "LPS-induced", "Neuroinflammatory")
+  )
+require_rows(a1_data, "A1_Neurotoxic_Astrocyte")
+
+# For small sets, use relaxed thresholds
+a1_tiers <- extract_tier_genes(a1_data,
+                                core_threshold = 6,
+                                standard_threshold = 4,
+                                extended_threshold = 2,
+                                core_max = 15,
+                                standard_max = 30,
+                                extended_max = 50)
+
+add_geneset("A1_Neurotoxic_Astrocyte", "Glia_Subtype", "core",
+            a1_tiers$core, a1_tiers$n_available_core,
+            "A1 neurotoxic astrocyte (LPS-induced; C3 canonical marker; abundant in HD)")
+add_geneset("A1_Neurotoxic_Astrocyte", "Glia_Subtype", "standard",
+            a1_tiers$standard, a1_tiers$n_available_standard,
+            "A1 neurotoxic astrocyte (LPS-induced; C3 canonical marker; abundant in HD)")
+add_geneset("A1_Neurotoxic_Astrocyte", "Glia_Subtype", "extended",
+            a1_tiers$extended, a1_tiers$n_available_extended,
+            "A1 neurotoxic astrocyte (LPS-induced; C3 canonical marker; abundant in HD)")
+
+# Canonical marker check
+if (!("C3" %in% a1_tiers$extended)) {
+  warning("C3, the canonical A1 marker, is not in A1_Neurotoxic_Astrocyte_extended. Check the database.")
+}
+
+# -----------------------------------------------------------------------------
+# 1.5.4 A2 Neuroprotective Astrocyte
+# Ischemia-induced, neuroprotective phenotype
+# Source: Liddelow 2017, Zamanian 2012
+# -----------------------------------------------------------------------------
+
+a2_data <- markers_scored %>%
+  filter(cell_type == "Astrocyte") %>%
+  filter(
+    cell_subtype %in% c("A2 neuroprotective astrocyte", "A2 neuroprotective", "A2", "A2-like",
+                        "Neuroprotective", "Ischemia-induced")
+  )
+require_rows(a2_data, "A2_Neuroprotective_Astrocyte")
+
+# For small sets, use relaxed thresholds
+a2_tiers <- extract_tier_genes(a2_data,
+                                core_threshold = 6,
+                                standard_threshold = 4,
+                                extended_threshold = 2,
+                                core_max = 15,
+                                standard_max = 30,
+                                extended_max = 50)
+
+add_geneset("A2_Neuroprotective_Astrocyte", "Glia_Subtype", "core",
+            a2_tiers$core, a2_tiers$n_available_core,
+            "A2 neuroprotective astrocyte (ischemia-induced; S100A10 marker)")
+add_geneset("A2_Neuroprotective_Astrocyte", "Glia_Subtype", "standard",
+            a2_tiers$standard, a2_tiers$n_available_standard,
+            "A2 neuroprotective astrocyte (ischemia-induced; S100A10 marker)")
+add_geneset("A2_Neuroprotective_Astrocyte", "Glia_Subtype", "extended",
+            a2_tiers$extended, a2_tiers$n_available_extended,
+            "A2 neuroprotective astrocyte (ischemia-induced; S100A10 marker)")
+
+# Typical marker check
+if (!("S100A10" %in% a2_tiers$extended)) {
+  warning("S100A10, the typical A2 marker, is not in A2_Neuroprotective_Astrocyte_extended. Check the database.")
+}
+
+# -----------------------------------------------------------------------------
+# 1.5.5 Homeostatic Microglia (non-activated baseline)
+# Resident microglia markers NOT specific to activation states
+# Source: Jurga 2020
+# -----------------------------------------------------------------------------
+
+# Get microglia markers EXCLUDING activation states
+homeostatic_micro_data <- markers_scored %>%
+  filter(cell_type == "Microglia") %>%
+  filter(
+    is.na(cell_subtype) |
+    cell_subtype %in% c("General marker", "Resident microglia (specific)") |
+    !grepl("M1|M2|activated|pro-inflammatory|anti-inflammatory|inducer",
+           cell_subtype, ignore.case = TRUE)
+  ) %>%
+  # Also exclude M1/M2 from sub_subtype
+  filter(
+    is.na(cell_sub_subtype) |
+    !grepl("M1|M2|pro-inflammatory|anti-inflammatory",
+           cell_sub_subtype, ignore.case = TRUE)
+  )
+require_rows(homeostatic_micro_data, "Homeostatic_Microglia")
+
+homeostatic_micro_tiers <- extract_tier_genes(homeostatic_micro_data)
+
+add_geneset("Homeostatic_Microglia", "Glia_Subtype", "core",
+            homeostatic_micro_tiers$core, homeostatic_micro_tiers$n_available_core,
+            "Homeostatic microglia (resident, non-activated; TMEM119, P2RY12)")
+add_geneset("Homeostatic_Microglia", "Glia_Subtype", "standard",
+            homeostatic_micro_tiers$standard, homeostatic_micro_tiers$n_available_standard,
+            "Homeostatic microglia (resident, non-activated; TMEM119, P2RY12)")
+add_geneset("Homeostatic_Microglia", "Glia_Subtype", "extended",
+            homeostatic_micro_tiers$extended, homeostatic_micro_tiers$n_available_extended,
+            "Homeostatic microglia (resident, non-activated; TMEM119, P2RY12)")
+
+# -----------------------------------------------------------------------------
+# 1.5.6 M1 Pro-inflammatory Microglia
+# Classically activated, pro-inflammatory phenotype
+# Source: Jurga 2020
+# -----------------------------------------------------------------------------
+
+m1_data <- markers_scored %>%
+  filter(cell_type == "Microglia") %>%
+  filter(
+    cell_subtype %in% c("M1 pro-inflammatory", "Activated (M1/M2 common)") |
+    cell_sub_subtype %in% c("M1 pro-inflammatory", "Transcription factor") |
+    # Also include "Activated microglia" that secrete A1 inducers
+    (cell_subtype == "Activated microglia" & cell_sub_subtype == "A1 inducer")
+  )
+require_rows(m1_data, "M1_Proinflammatory_Microglia")
+
+# For small sets, use relaxed thresholds
+m1_tiers <- extract_tier_genes(m1_data,
+                                core_threshold = 6,
+                                standard_threshold = 4,
+                                extended_threshold = 2,
+                                core_max = 20,
+                                standard_max = 40,
+                                extended_max = 80)
+
+add_geneset("M1_Proinflammatory_Microglia", "Glia_Subtype", "core",
+            m1_tiers$core, m1_tiers$n_available_core,
+            "M1 pro-inflammatory microglia (classically activated; IL1A, TNF, iNOS)")
+add_geneset("M1_Proinflammatory_Microglia", "Glia_Subtype", "standard",
+            m1_tiers$standard, m1_tiers$n_available_standard,
+            "M1 pro-inflammatory microglia (classically activated; IL1A, TNF, iNOS)")
+add_geneset("M1_Proinflammatory_Microglia", "Glia_Subtype", "extended",
+            m1_tiers$extended, m1_tiers$n_available_extended,
+            "M1 pro-inflammatory microglia (classically activated; IL1A, TNF, iNOS)")
+
+# -----------------------------------------------------------------------------
+# 1.5.7 M2 Anti-inflammatory Microglia
+# Alternatively activated, neuroprotective phenotype
+# Source: Jurga 2020
+# -----------------------------------------------------------------------------
+
+m2_data <- markers_scored %>%
+  filter(cell_type == "Microglia") %>%
+  filter(
+    cell_subtype %in% c("M2 anti-inflammatory") |
+    cell_sub_subtype %in% c("M2 anti-inflammatory")
+  )
+require_rows(m2_data, "M2_Antiinflammatory_Microglia")
+
+# For small sets, use relaxed thresholds
+m2_tiers <- extract_tier_genes(m2_data,
+                                core_threshold = 6,
+                                standard_threshold = 4,
+                                extended_threshold = 2,
+                                core_max = 20,
+                                standard_max = 40,
+                                extended_max = 80)
+
+add_geneset("M2_Antiinflammatory_Microglia", "Glia_Subtype", "core",
+            m2_tiers$core, m2_tiers$n_available_core,
+            "M2 anti-inflammatory microglia (alternatively activated; IL10, ARG1, MRC1)")
+add_geneset("M2_Antiinflammatory_Microglia", "Glia_Subtype", "standard",
+            m2_tiers$standard, m2_tiers$n_available_standard,
+            "M2 anti-inflammatory microglia (alternatively activated; IL10, ARG1, MRC1)")
+add_geneset("M2_Antiinflammatory_Microglia", "Glia_Subtype", "extended",
+            m2_tiers$extended, m2_tiers$n_available_extended,
+            "M2 anti-inflammatory microglia (alternatively activated; IL10, ARG1, MRC1)")
+
+# ============================================================================
+# CATEGORY 2: MSN SUBTYPES
+# ============================================================================
+
+# -----------------------------------------------------------------------------
+# 2.1 D1_MSN (Direct pathway)
+# -----------------------------------------------------------------------------
+
+d1_data <- markers_scored %>%
+  filter(cell_type == "MSN", cell_subtype == "D1")
+require_rows(d1_data, "D1_MSN")
+
+d1_tiers <- extract_tier_genes(d1_data)
+
+add_geneset("D1_MSN", "MSN_Subtype", "core",
+            d1_tiers$core, d1_tiers$n_available_core,
+            "D1 MSN / direct pathway / striatonigral")
+add_geneset("D1_MSN", "MSN_Subtype", "standard",
+            d1_tiers$standard, d1_tiers$n_available_standard,
+            "D1 MSN / direct pathway / striatonigral")
+add_geneset("D1_MSN", "MSN_Subtype", "extended",
+            d1_tiers$extended, d1_tiers$n_available_extended,
+            "D1 MSN / direct pathway / striatonigral")
+
+# -----------------------------------------------------------------------------
+# 2.2 D2_MSN (Indirect pathway)
+# -----------------------------------------------------------------------------
+
+d2_data <- markers_scored %>%
+  filter(cell_type == "MSN", cell_subtype == "D2")
+require_rows(d2_data, "D2_MSN")
+
+d2_tiers <- extract_tier_genes(d2_data)
+
+add_geneset("D2_MSN", "MSN_Subtype", "core",
+            d2_tiers$core, d2_tiers$n_available_core,
+            "D2 MSN / indirect pathway / striatopallidal")
+add_geneset("D2_MSN", "MSN_Subtype", "standard",
+            d2_tiers$standard, d2_tiers$n_available_standard,
+            "D2 MSN / indirect pathway / striatopallidal")
+add_geneset("D2_MSN", "MSN_Subtype", "extended",
+            d2_tiers$extended, d2_tiers$n_available_extended,
+            "D2 MSN / indirect pathway / striatopallidal")
+
+# -----------------------------------------------------------------------------
+# 2.3 Eccentric_MSN
+# -----------------------------------------------------------------------------
+
+eccentric_data <- markers_scored %>%
+  filter(cell_type == "MSN", cell_subtype %in% c("Eccentric", "Eccentric SPN"))
+require_rows(eccentric_data, "Eccentric_MSN")
+
+eccentric_tiers <- extract_tier_genes(eccentric_data)
+
+# Note: Eccentric may not have enough for Core tier
+add_geneset("Eccentric_MSN", "MSN_Subtype", "core",
+            eccentric_tiers$core, eccentric_tiers$n_available_core,
+            "Eccentric MSN (rare subtype)")
+add_geneset("Eccentric_MSN", "MSN_Subtype", "standard",
+            eccentric_tiers$standard, eccentric_tiers$n_available_standard,
+            "Eccentric MSN (rare subtype)")
+add_geneset("Eccentric_MSN", "MSN_Subtype", "extended",
+            eccentric_tiers$extended, eccentric_tiers$n_available_extended,
+            "Eccentric MSN (rare subtype)")
+
+# ============================================================================
+# CATEGORY 3: INTERNEURON SUBTYPES
+# ============================================================================
+
+# -----------------------------------------------------------------------------
+# 3.1 Chat_Interneuron (Cholinergic)
+# -----------------------------------------------------------------------------
+
+chat_data <- markers_scored %>%
+  filter(cell_type == "Interneuron",
+         cell_subtype %in% c("Chat+ interneuron", "Cholinergic interneuron"))
+require_rows(chat_data, "Chat_Interneuron")
+
+chat_tiers <- extract_tier_genes(chat_data)
+
+add_geneset("Chat_Interneuron", "Interneuron_Subtype", "core",
+            chat_tiers$core, chat_tiers$n_available_core,
+            "Cholinergic interneurons (Chat+/TANs)")
+add_geneset("Chat_Interneuron", "Interneuron_Subtype", "standard",
+            chat_tiers$standard, chat_tiers$n_available_standard,
+            "Cholinergic interneurons (Chat+/TANs)")
+add_geneset("Chat_Interneuron", "Interneuron_Subtype", "extended",
+            chat_tiers$extended, chat_tiers$n_available_extended,
+            "Cholinergic interneurons (Chat+/TANs)")
+
+# -----------------------------------------------------------------------------
+# 3.2 Pvalb_Interneuron (Fast-spiking)
+# -----------------------------------------------------------------------------
+
+pvalb_data <- markers_scored %>%
+  filter(cell_type == "Interneuron",
+         cell_subtype %in% c("Pvalb+ interneuron", "Fast-spiking interneuron"))
+require_rows(pvalb_data, "Pvalb_Interneuron")
+
+pvalb_tiers <- extract_tier_genes(pvalb_data)
+
+add_geneset("Pvalb_Interneuron", "Interneuron_Subtype", "core",
+            pvalb_tiers$core, pvalb_tiers$n_available_core,
+            "Parvalbumin+ fast-spiking interneurons")
+add_geneset("Pvalb_Interneuron", "Interneuron_Subtype", "standard",
+            pvalb_tiers$standard, pvalb_tiers$n_available_standard,
+            "Parvalbumin+ fast-spiking interneurons")
+add_geneset("Pvalb_Interneuron", "Interneuron_Subtype", "extended",
+            pvalb_tiers$extended, pvalb_tiers$n_available_extended,
+            "Parvalbumin+ fast-spiking interneurons")
+
+# -----------------------------------------------------------------------------
+# 3.3 SST_Interneuron (Somatostatin+)
+# -----------------------------------------------------------------------------
+
+sst_data <- markers_scored %>%
+  filter(cell_type == "Interneuron",
+         cell_subtype %in% c("SST+ interneuron", "NPY interneuron"))  # NPY often co-express SST
+require_rows(sst_data, "SST_Interneuron")
+
+sst_tiers <- extract_tier_genes(sst_data)
+
+add_geneset("SST_Interneuron", "Interneuron_Subtype", "core",
+            sst_tiers$core, sst_tiers$n_available_core,
+            "Somatostatin+ interneurons (includes NPY+)")
+add_geneset("SST_Interneuron", "Interneuron_Subtype", "standard",
+            sst_tiers$standard, sst_tiers$n_available_standard,
+            "Somatostatin+ interneurons (includes NPY+)")
+add_geneset("SST_Interneuron", "Interneuron_Subtype", "extended",
+            sst_tiers$extended, sst_tiers$n_available_extended,
+            "Somatostatin+ interneurons (includes NPY+)")
+
+# ============================================================================
+# CATEGORY 4: PATHWAY-BASED MARKERS
+# ============================================================================
+#
+# PURPOSE: Create gene sets for functional pathway markers that are NOT
+#          cell-type specific. These are literature-curated gene sets for:
+#          - OVT73 sheep HD panel (Handley et al. 2017), formerly mislabelled
+#            Urea_metabolism, see the filter chunk
+#          - Heat shock proteins/proteostasis (Malla et al. 2021)
+#          - DNA repair/somatic expansion (Handsaker et al. 2025)
+#
+# DESIGN: Unlike cell-type markers, pathway markers do NOT use tiered scoring.
+#         All genes from each pathway are included at all tiers since these
+#         are curated functional gene sets, not empirically derived markers.
+#
+# NOTE: These markers bypass the detection filter in markers_filtered because
+#       pathway membership is independent of expression in our specific model.
+# ============================================================================
+
+# Get pathway markers (these are in markers_filtered unfiltered)
+pathway_data <- markers_filtered %>%
+  filter(cell_class == "Pathway")
+
+if (nrow(pathway_data) == 0) {
+  stop("No pathway markers in markers_filtered. Expected pathway types ",
+       "DNA_repair, Proteostasis, OVT73_sheep_panel from 03_markers/11_pathway_sets.R.")
+}
+
+# Get unique pathway types, in database order (this sets the set order)
+pathway_types <- unique(pathway_data$cell_type)
+
+expected_pathway_types <- c("DNA_repair", "Proteostasis", "OVT73_sheep_panel")
+missing_pathway_types <- base::setdiff(expected_pathway_types, pathway_types)
+if (length(missing_pathway_types) > 0) {
+  stop("Pathway type(s) missing from markers_filtered: ",
+       paste(missing_pathway_types, collapse = ", "),
+       ". Found: ", paste(pathway_types, collapse = ", "),
+       ". They are built by 03_markers/11_pathway_sets.R.")
+}
+
+# Create gene sets for each pathway
+for (pathway_name in pathway_types) {
+
+  # Get all genes for this pathway
+  pathway_genes_data <- pathway_data %>%
+    filter(cell_type == pathway_name)
+
+  # Extract unique gene symbols
+  pathway_genes <- pathway_genes_data %>%
+    pull(gene_symbol) %>%
+    unique() %>%
+    sort()
+
+  n_genes <- length(pathway_genes)
+
+  # For pathway markers, all tiers get the same genes
+  # (no tiered scoring - these are curated functional gene sets)
+  add_geneset(pathway_name, "Pathway", "core",
+              pathway_genes, n_genes,
+              paste0("Literature-curated ", pathway_name, " markers"))
+
+  add_geneset(pathway_name, "Pathway", "standard",
+              pathway_genes, n_genes,
+              paste0("Literature-curated ", pathway_name, " markers"))
+
+  add_geneset(pathway_name, "Pathway", "extended",
+              pathway_genes, n_genes,
+              paste0("Literature-curated ", pathway_name, " markers"))
+
+  n_detected <- sum(pathway_genes_data$detected_in_pig_rnaseq, na.rm = TRUE)
+  n_total_entries <- nrow(pathway_genes_data)
+  message("Pathway set ", pathway_name, ": ", n_genes, " genes in all tiers, ",
+          n_detected, "/", n_total_entries, " entries detected in pig RNA-seq")
+}
+
+# ============================================================================
+# SUMMARY TABLE
+# ============================================================================
+
+# Format summary table
+summary_wide <- geneset_metadata %>%
+  mutate(
+    genes_info = paste0(n_genes, ifelse(capped, paste0(" (of ", n_available, ")"), ""))
+  ) %>%
+  select(set_name, category, tier, genes_info) %>%
+  pivot_wider(
+    id_cols = c(set_name, category),
+    names_from = tier,
+    values_from = genes_info
+  ) %>%
+  # Extract base name for cleaner display
+  mutate(
+    base_name = str_remove(set_name, "_(core|standard|extended)$")
+  ) %>%
+  select(base_name, category, core, standard, extended) %>%
+  distinct(base_name, .keep_all = TRUE)
+
+# Reorder to match the building order
+summary_wide <- summary_wide %>%
+  mutate(
+    order = case_when(
+      # Category 1: Cell Type Level
+      base_name == "MSN_all" ~ 1,
+      base_name == "Interneuron_all" ~ 2,
+      base_name == "Astrocyte" ~ 3,
+      base_name == "Microglia" ~ 4,
+      base_name == "Oligodendrocyte" ~ 5,
+
+      # Category 1.5: Reactive Gliosis
+      base_name == "Homeostatic_Astrocyte" ~ 6,
+      base_name == "Pan_Reactive_Astrocyte" ~ 7,
+      base_name == "A1_Neurotoxic_Astrocyte" ~ 8,
+      base_name == "A2_Neuroprotective_Astrocyte" ~ 9,
+      base_name == "Homeostatic_Microglia" ~ 10,
+      base_name == "M1_Proinflammatory_Microglia" ~ 11,
+      base_name == "M2_Antiinflammatory_Microglia" ~ 12,
+
+      # Category 2: MSN Subtypes
+      base_name == "D1_MSN" ~ 13,
+      base_name == "D2_MSN" ~ 14,
+      base_name == "Eccentric_MSN" ~ 15,
+
+      # Category 3: Interneuron Subtypes
+      base_name == "Chat_Interneuron" ~ 16,
+      base_name == "Pvalb_Interneuron" ~ 17,
+      base_name == "SST_Interneuron" ~ 18,
+
+      # Category 4: Pathway Markers
+      base_name == "OVT73_sheep_panel" ~ 19,
+      base_name == "Proteostasis" ~ 20,
+      base_name == "DNA_repair" ~ 21,
+      TRUE ~ 99
+    )
+  ) %>%
+  arrange(order) %>%
+  select(-order)
+
+# Gene sets by tier (n_genes shown, capped sets show 'of N available')
+print(summary_wide, n = Inf)
+
+# Flag sets below the target size (relaxed for the small reactive sets, which
+# are expected to be smaller, fewer validated markers)
+problematic <- geneset_metadata %>%
+  filter(
+    (tier == "core" & n_genes < 10) |
+    (tier == "standard" & n_genes < 20) |
+    (tier == "extended" & n_genes < 30)
+  )
+
+if (nrow(problematic) > 0) {
+  print(problematic %>% select(set_name, tier, n_genes, n_available))
+}
+
+message("Built ", length(marker_genesets), " gene sets (",
+        sum(geneset_metadata$category == "Cell_Type"), " Cell_Type, ",
+        sum(geneset_metadata$category == "Glia_Subtype"), " Glia_Subtype, ",
+        sum(geneset_metadata$category == "MSN_Subtype"), " MSN_Subtype, ",
+        sum(geneset_metadata$category == "Interneuron_Subtype"), " Interneuron_Subtype, ",
+        sum(geneset_metadata$category == "Pathway"), " Pathway), ",
+        nrow(problematic), " below target size")
+```
+
+# 6. Manual curation fixes
+
+```{r manual_curation_fixes}
+# Manual corrections from the literature review of the built sets. A set named
+# here that does not exist is an error, not a skip, so a renamed set cannot make
+# a fix silently disappear.
+
+# --- FIX 1: Remove VIM from Microglia sets ---
+# Reason: VIM is primarily an astrocyte marker; only expressed in activated microglia
+for(tier in c("core", "standard", "extended")) {
+  set_name <- paste0("Microglia_", tier)
+  if(!(set_name %in% names(marker_genesets))) {
+    stop("Curation fix VIM: set ", set_name, " does not exist in marker_genesets")
+  }
+  before <- length(marker_genesets[[set_name]])
+  marker_genesets[[set_name]] <- base::setdiff(marker_genesets[[set_name]], "VIM")
+  after <- length(marker_genesets[[set_name]])
+  if(before != after) message("  ", set_name, ": removed VIM")
+}
+
+# --- FIX 2: Remove SYNPR from D1/D2 subtype sets ---
+# Reason: Pan-neuronal synaptic vesicle protein, not D1/D2-specific
+for(subtype in c("D1_MSN", "D2_MSN")) {
+  for(tier in c("core", "standard", "extended")) {
+    set_name <- paste0(subtype, "_", tier)
+    if(!(set_name %in% names(marker_genesets))) {
+      stop("Curation fix SYNPR: set ", set_name, " does not exist in marker_genesets")
+    }
+    before <- length(marker_genesets[[set_name]])
+    marker_genesets[[set_name]] <- base::setdiff(marker_genesets[[set_name]], "SYNPR")
+    after <- length(marker_genesets[[set_name]])
+    if(before != after) message("  ", set_name, ": removed SYNPR")
+  }
+}
+
+# --- ID4, reviewed and retained ---
+# ID4 was considered for removal from the MSN_all sets (primarily a neural stem
+# cell regulator, not clearly MSN-specific) and kept pending a check of the
+# original source. It is also a Matrix compartment marker in
+# add_compartment_marker_sets.R, so removing it here would not remove it from
+# the database.
+
+message("Manual curation applied: VIM out of Microglia_*, SYNPR out of D1_MSN_* and D2_MSN_*. ",
+        length(marker_genesets), " sets")
+```
+
+# 7. Inject the curated add-on sets and export
+
+```{r export_marker_genesets}
+# The two add-on scripts (sourced in setup) inject the curated immune state and
+# pathway sets and the striosome and matrix compartment sets before export, so a
+# full rebuild never loses them.
+#
+# Route switch (see APPLY_BASE_CORRECTIONS in setup). The standalone wrapper of
+# add_immune_marker_sets.R first applies apply_base_set_corrections() (RORB out of
+# the six astrocyte sets, CD14 out of Astrocyte_standard/_extended and the three
+# A2 sets, IRF8 into Microglia_standard/_extended, CD14 into the three M1 sets)
+# and drop_retired_sets() (Tcell_Cytotoxic_*), then injects the immune sets.
+# With TRUE this chunk does the same, in the same order, so a re-knit reproduces
+# the wrapper route. With FALSE it only injects, the original behaviour of this
+# chunk. The compartment sets are injected last in both routes.
+
+if (APPLY_BASE_CORRECTIONS) {
+  marker_genesets <- apply_base_set_corrections(marker_genesets)
+  .r <- drop_retired_sets(marker_genesets, geneset_metadata)
+  marker_genesets  <- .r$genesets
+  geneset_metadata <- .r$metadata
+} else {
+  message("APPLY_BASE_CORRECTIONS is FALSE: base-set corrections and the retired-set drop are skipped (plain Rmd route)")
+}
+
+.r <- add_immune_marker_sets(marker_genesets, geneset_metadata)
+marker_genesets  <- .r$genesets
+geneset_metadata <- .r$metadata
+.r <- add_compartment_marker_sets(marker_genesets, geneset_metadata)
+marker_genesets  <- .r$genesets
+geneset_metadata <- .r$metadata
+
+# Every set a figure script or the supplementary tables select by name must exist
+expected_sets <- c(
+  # fig2 marker GSEA, heatmaps and concordance
+  "D2_MSN_standard", "D1_MSN_standard", "MSN_all_standard", "Interneuron_all_standard",
+  "Oligodendrocyte_standard", "Astrocyte_standard", "Microglia_standard",
+  "Striosome_standard", "Matrix_standard",
+  # fig4 glial and immune panels
+  "M1_Proinflammatory_Microglia_standard", "M2_Antiinflammatory_Microglia_standard",
+  "Pan_Reactive_Astrocyte_standard", "A1_Neurotoxic_Astrocyte_standard",
+  "A2_Neuroprotective_Astrocyte_standard",
+  "Microglia_DAM_standard", "Microglia_MHCII_standard", "Microglia_IFN_standard",
+  "Complement_full_standard", "TLR_NFkB_standard", "Cytokine_full_standard",
+  "Chemokine_Fractalkine_standard", "Tcell_standard",
+  # fig5 DNA repair heatmap
+  "DNA_repair_standard"
+)
+missing_sets <- base::setdiff(expected_sets, names(marker_genesets))
+if (length(missing_sets) > 0) {
+  stop("Marker set(s) the figure scripts read by name are missing after the add-ons: ",
+       paste(missing_sets, collapse = ", "))
+}
+if (!base::setequal(names(marker_genesets), geneset_metadata$set_name)) {
+  stop("marker_genesets and geneset_metadata disagree on the set names")
+}
+message("Add-on sets injected, ", length(marker_genesets), " marker sets in total")
+
+dir.create(final_dir, recursive = TRUE, showWarnings = FALSE)
+
+# ============================================================================
+# FORMAT 1: GMT FORMAT (for clusterProfiler GSEA)
+# ============================================================================
+
+gmt_lines <- character()
+
+for(set_name in names(marker_genesets)) {
+  genes <- marker_genesets[[set_name]]
+  description <- geneset_metadata$description[geneset_metadata$set_name == set_name]
+
+  # GMT format: NAME <tab> DESCRIPTION <tab> GENE1 <tab> GENE2 <tab> ...
+  gmt_line <- paste(c(set_name, description, genes), collapse = "\t")
+  gmt_lines <- c(gmt_lines, gmt_line)
+}
+
+gmt_file <- file.path(final_dir, "260209_marker_genesets.gmt")
+writeLines(gmt_lines, gmt_file)
+
+# ============================================================================
+# FORMAT 2: RDS FORMAT (for direct R loading)
+# ============================================================================
+
+# Save gene sets
+rds_file <- file.path(final_dir, "260209_marker_genesets.rds")
+saveRDS(marker_genesets, rds_file)
+
+# Save metadata
+meta_file <- file.path(final_dir, "260209_marker_genesets_metadata.rds")
+saveRDS(geneset_metadata, meta_file)
+
+# ============================================================================
+# FORMAT 3: TXT FORMAT (human readable, one file per tier)
+# ============================================================================
+# Written through a connection rather than sink(), so an error cannot leave the
+# console redirected. The cat() calls are unchanged, so the bytes are the same.
+
+for(t in c("core", "standard", "extended")) {
+
+  txt_file <- file.path(final_dir, paste0("260209_marker_genesets_", t, ".txt"))
+
+  con <- file(txt_file, "w")
+
+  cat("MARKER GENE SETS -", toupper(t), "TIER\n", file = con)
+  cat("Generated:", Sys.Date(), "\n", file = con)
+  cat(rep("=", 60), "\n\n", sep = "", file = con)
+
+  tier_sets <- names(marker_genesets)[grepl(paste0("_", t, "$"), names(marker_genesets))]
+
+  for(set_name in tier_sets) {
+    genes <- marker_genesets[[set_name]]
+    desc <- geneset_metadata$description[geneset_metadata$set_name == set_name]
+
+    cat(set_name, "\n", file = con)
+    cat("Description:", desc, "\n", file = con)
+    cat("N genes:", length(genes), "\n", file = con)
+    cat("Genes:", paste(genes, collapse = ", "), "\n", file = con)
+    cat(rep("-", 40), "\n\n", sep = "", file = con)
+  }
+
+  close(con)
+}
+
+# ============================================================================
+# FORMAT 4: CSV FORMAT (long, one row per gene)
+# ============================================================================
+
+csv_long <- data.frame()
+
+for(set_name in names(marker_genesets)) {
+  genes <- marker_genesets[[set_name]]
+  meta <- geneset_metadata %>% filter(set_name == !!set_name)
+
+  df_temp <- data.frame(
+    set_name = set_name,
+    category = meta$category,
+    tier = meta$tier,
+    gene_symbol = genes,
+    stringsAsFactors = FALSE
+  )
+  csv_long <- rbind(csv_long, df_temp)
+}
+
+csv_file <- file.path(final_dir, "260209_marker_genesets_long.csv")
+write.csv(csv_long, csv_file, row.names = FALSE)
+
+# ============================================================================
+# FORMAT 5: SUMMARY TABLE
+# ============================================================================
+
+summary_file <- file.path(final_dir, "260209_marker_genesets_summary.csv")
+write.csv(geneset_metadata, summary_file, row.names = FALSE)
+
+# ============================================================================
+# VERIFICATION
+# ============================================================================
+
+# The files this script writes (older 260209_DIAG_* files in the folder come from the
+# superseded diagnostics and are not touched).
+files_created <- c("260209_marker_genesets.rds", "260209_marker_genesets_metadata.rds",
+                   "260209_marker_genesets.gmt", "260209_marker_genesets_core.txt",
+                   "260209_marker_genesets_standard.txt", "260209_marker_genesets_extended.txt",
+                   "260209_marker_genesets_long.csv", "260209_marker_genesets_summary.csv")
+missing_out <- files_created[!file.exists(file.path(final_dir, files_created))]
+if (length(missing_out) > 0) stop("Output not written: ", paste(missing_out, collapse = ", "))
+message("Wrote ", length(gmt_lines), " gene sets (", nrow(csv_long), " gene rows) to ", final_dir, ": ",
+        paste(files_created, collapse = ", "))
+```

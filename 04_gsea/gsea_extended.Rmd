@@ -1,0 +1,294 @@
+---
+title: "gsea_extended"
+output: html_document
+---
+
+# Overview
+
+GSEA on three further human gene-set collections, MSigDB Hallmark, MitoCarta 3.0 and
+WikiPathways, for all twelve comparisons (RNA-seq 4yo, 8yo, wt_aging, tg_progression,
+proteomics normall 4yo, 8yo, old, wt_aging, tg_progression, proteomics age-normalized 4yo,
+8yo, old).
+
+Input. The human-ortholog ranked lists written by 04_gsea/gsea_main.Rmd
+(`prot_RNA_multiomics_final/saved_objects/ranked_lists/all_ranked_lists_human.rds`). The
+collections are human, so the human lists are used. MitoCarta 3.0 is read from the
+downloaded `Human.MitoCarta3.0.xls` in EXTERNAL_DIR. Hallmark and WikiPathways come from
+msigdbr, fetched once and then read from the saved copy (see `get_or_download()`).
+
+Output. One nested object, `saved_objects/260210_GSEA_new3_all_gsea_results.rds`
+(EXTENDED_GSEA_NESTED_BUILD in config.R), keyed by database (`hallmark`, `mitocarta`,
+`wikipathways`) and then by dataset id (`RNA_4yo`, `Prot_normall_old`,
+`Prot_agenorm_8yo`, and so on). The date in the name is the day the object was first
+built and is not updated. `rebuild_extended_gsea_master_v21.R` flattens it into the
+table the figure scripts read.
+
+The run the manuscript used is shipped in `scripts_public/data/gsea_extended/`
+(EXTENDED_GSEA_NESTED and EXTENDED_GSEA_FLAT), and that is the copy the figures, the
+tables and the pathway metadata read. That run set no seed, and fgsea's permutation
+p values and NES are Monte Carlo estimates, so no run can reproduce it exactly. On
+identical inputs the two differ at the margin only (104 of 8,849 pathway results
+crossed FDR 0.05 between the manuscript run and a re-run, all with adjusted p between
+0.02 and 0.10). This script now seeds every call, so its own runs repeat exactly.
+
+Every `GSEA()` call runs with `pvalueCutoff = 1`, so every tested set is kept and the
+significance filter is applied where the results are consumed.
+
+```{r setup, warning = TRUE, message = TRUE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE)
+
+## Shared configuration. Finds the project root and defines every folder.
+.config <- c("config.R", "../config.R", "../../config.R", "scripts_public/config.R")
+.config <- .config[file.exists(.config)][1]
+if (is.na(.config)) stop("config.R not found. Run from the project root or from scripts_public/.")
+source(.config)
+
+library(clusterProfiler)
+library(DOSE)
+library(readxl)
+library(msigdbr)
+library(dplyr)
+library(tidyr)
+
+# The msigdbr tables are read through get_or_download() from config.R: the shipped
+# tables in GENESETS_DIR first, then a download saved in SAVED_OBJECTS, and a live
+# fetch only when neither exists. gsea_main.Rmd reads the same files, so both scripts
+# run on the same tables. The README records the dates.
+
+# Coverage of a gene-set collection in one ranked list, as a percentage.
+coverage_pct <- function(genes, ranked) round(sum(genes %in% names(ranked)) / length(genes) * 100, 1)
+```
+
+# 1. Load the human-ortholog ranked lists
+
+```{r load_ranked_lists}
+# ---- 1. Load ranked lists ----
+human_ranked <- read_required(
+  file.path(MULTIOMICS_DIR, "saved_objects", "ranked_lists", "all_ranked_lists_human.rds"),
+  producer = "04_gsea/gsea_main.Rmd"
+)
+stopifnot(all(c("rnaseq","prot_normall","prot_agenorm") %in% names(human_ranked)))
+
+rnaseq_ranked       <- human_ranked$rnaseq
+prot_normall_ranked <- human_ranked$prot_normall
+prot_agenorm_ranked <- human_ranked$prot_agenorm
+
+message("Human ranked lists loaded. RNA: ", paste(names(rnaseq_ranked), collapse = ", "),
+        ". Prot normall: ", paste(names(prot_normall_ranked), collapse = ", "),
+        ". Prot age_norm: ", paste(names(prot_agenorm_ranked), collapse = ", "))
+```
+
+# 2. MSigDB Hallmark gene sets
+
+```{r prepare_hallmark}
+# ---- 2. Hallmark ----
+hallmark_df <- get_or_download("msigdbr_hallmark", function() {
+  msigdbr(species = "Homo sapiens", category = "H")
+})
+
+# Convert to TERM2GENE format for clusterProfiler
+hallmark_t2g <- hallmark_df %>%
+  select(gs_name, gene_symbol) %>%
+  distinct()
+
+hallmark_genes <- unique(hallmark_df$gene_symbol)
+message("Hallmark: ", n_distinct(hallmark_df$gs_name), " sets, ", length(hallmark_genes),
+        " genes, ", coverage_pct(hallmark_genes, rnaseq_ranked[["8yo"]]),
+        " percent present in the RNA 8yo list")
+```
+
+# 3. MitoCarta 3.0 gene sets
+
+```{r prepare_mitocarta}
+# ---- 3. MitoCarta ----
+# Sheet "A Human MitoCarta3.0" lists the 1136 high-confidence mitochondrial genes
+# with their MitoPathways (pipe-delimited, hierarchical with ">" separators) and
+# sub-mitochondrial localization.
+mitocarta_file <- file.path(EXTERNAL_DIR, "Human.MitoCarta3.0.xls")
+mitocarta_main <- read_required(
+  mitocarta_file,
+  producer = "no script. It is the MitoCarta 3.0 download (Rath et al. 2021), see README",
+  reader = read_excel, sheet = "A Human MitoCarta3.0"
+)
+
+symbol_col  <- "Symbol"
+pathway_col <- grep("MitoPathways", colnames(mitocarta_main), value = TRUE)[1]
+subloc_col  <- grep("SubMitoLocalization", colnames(mitocarta_main), value = TRUE)[1]
+if (is.na(pathway_col)) {
+  stop("No MitoPathways column in ", mitocarta_file, ". Columns: ",
+       paste(colnames(mitocarta_main), collapse = ", "))
+}
+if (is.na(subloc_col)) {
+  stop("No SubMitoLocalization column in ", mitocarta_file, ". Columns: ",
+       paste(colnames(mitocarta_main), collapse = ", "))
+}
+stopifnot(symbol_col %in% colnames(mitocarta_main))
+
+# Part A, one gene set per MitoPathways entry
+mitocarta_pathways <- mitocarta_main %>%
+  select(gene = all_of(symbol_col), pathways = all_of(pathway_col)) %>%
+  filter(!is.na(pathways), pathways != "0", pathways != "") %>%
+  separate_rows(pathways, sep = "\\s*\\|\\s*") %>%
+  mutate(pathways = trimws(pathways)) %>%
+  filter(pathways != "")
+
+# The term IDs are built here and nowhere else. The figure scripts strip the
+# MITOCARTA_ prefix and match on the rest, so the upper-casing and the space to
+# underscore replacement (which keeps the ">" hierarchy separators) must stay as
+# they are.
+mitocarta_t2g <- mitocarta_pathways %>%
+  select(term = pathways, gene) %>%
+  distinct() %>%
+  mutate(term = paste0("MITOCARTA_", gsub(" ", "_", toupper(term))))
+
+# Part B, sub-mitochondrial localization sets, "unknown" excluded
+subloc_sets <- mitocarta_main %>%
+  select(gene = all_of(symbol_col), subloc = all_of(subloc_col)) %>%
+  filter(!is.na(subloc), subloc != "", subloc != "unknown") %>%
+  mutate(subloc = paste0("MITOCARTA_LOCALIZATION_", toupper(subloc)))
+
+subloc_t2g <- subloc_sets %>%
+  select(term = subloc, gene) %>%
+  distinct()
+
+mitocarta_t2g <- bind_rows(mitocarta_t2g, subloc_t2g)
+
+# Part C, one set holding every MitoCarta gene
+all_mito_t2g <- data.frame(
+  term = "MITOCARTA_ALL_MITOCHONDRIAL",
+  gene = mitocarta_main[[symbol_col]]
+)
+
+mitocarta_t2g <- bind_rows(mitocarta_t2g, all_mito_t2g) %>%
+  distinct()
+
+mito_genes <- unique(mitocarta_t2g$gene)
+message("MitoCarta: ", n_distinct(mitocarta_t2g$term), " sets (",
+        n_distinct(mitocarta_pathways$pathways), " pathways, ",
+        n_distinct(subloc_t2g$term), " localizations, 1 all-mitochondrial), ",
+        nrow(mitocarta_t2g), " term-gene pairs, ", length(mito_genes), " genes, ",
+        coverage_pct(mito_genes, rnaseq_ranked[["8yo"]]), " percent present in the RNA 8yo list")
+```
+
+# 4. WikiPathways gene sets
+
+```{r prepare_wikipathways}
+# ---- 4. WikiPathways ----
+wikipathways_df <- get_or_download("msigdbr_wikipathways", function() {
+  msigdbr(species = "Homo sapiens",
+          category = "C2",
+          subcategory = "CP:WIKIPATHWAYS")
+})
+
+# Convert to TERM2GENE format
+wikipathways_t2g <- wikipathways_df %>%
+  select(gs_name, gene_symbol) %>%
+  distinct()
+
+wiki_genes <- unique(wikipathways_df$gene_symbol)
+message("WikiPathways: ", n_distinct(wikipathways_df$gs_name), " sets, ", length(wiki_genes),
+        " genes, ", coverage_pct(wiki_genes, rnaseq_ranked[["8yo"]]),
+        " percent present in the RNA 8yo list")
+```
+
+# 5. GSEA helper
+
+```{r gsea_helper}
+# ---- 5. GSEA helper ----
+# One GSEA() call on one ranked list and one TERM2GENE table. pvalueCutoff = 1 keeps
+# every tested set. Zero tested sets is a failure for these collections, so it stops.
+run_gsea_database <- function(ranked_list, term2gene, comparison_name, db_name,
+                               min_size = 10, max_size = 500) {
+
+  # fgsea draws random permutations. The seed makes a run repeatable. The manuscript
+  # run had no seed, see the header.
+  set.seed(42)
+  gsea_result <- GSEA(
+    geneList = ranked_list,
+    TERM2GENE = term2gene,
+    pvalueCutoff = 1,
+    pAdjustMethod = "BH",
+    minGSSize = min_size,
+    maxGSSize = max_size,
+    by = "fgsea",
+    verbose = FALSE
+  )
+
+  if (is.null(gsea_result) || nrow(gsea_result) == 0) {
+    stop("GSEA returned no tested set for ", comparison_name, " on ", db_name,
+         ". Check the ranked list and the gene-set table.")
+  }
+
+  return(gsea_result)
+}
+```
+
+# 6. Run GSEA on every dataset and database
+
+```{r run_all_gsea}
+# ---- 6. Run GSEA ----
+gsea_results <- list(
+  hallmark = list(),
+  mitocarta = list(),
+  wikipathways = list()
+)
+
+# MitoCarta uses minGSSize 5 because several of its sets are small, the two msigdbr
+# collections use the default 10.
+run_all_databases <- function(ranked_list, dataset_name, results_list) {
+
+  results_list$hallmark[[dataset_name]] <- run_gsea_database(
+    ranked_list, hallmark_t2g, dataset_name, "Hallmark"
+  )
+
+  results_list$mitocarta[[dataset_name]] <- run_gsea_database(
+    ranked_list, mitocarta_t2g, dataset_name, "MitoCarta", min_size = 5
+  )
+
+  results_list$wikipathways[[dataset_name]] <- run_gsea_database(
+    ranked_list, wikipathways_t2g, dataset_name, "WikiPathways"
+  )
+
+  return(results_list)
+}
+
+# The dataset ids built here (RNA_<comparison>, Prot_normall_<comparison>,
+# Prot_agenorm_<comparison>) are the keys the downstream scripts parse. The RNA
+# lists run first, then normall, then age-normalized, which fixes the key order in
+# the saved object.
+for (comp_name in names(rnaseq_ranked)) {
+  dataset_id <- paste0("RNA_", comp_name)
+  gsea_results <- run_all_databases(rnaseq_ranked[[comp_name]], dataset_id, gsea_results)
+}
+
+for (comp_name in names(prot_normall_ranked)) {
+  dataset_id <- paste0("Prot_normall_", comp_name)
+  gsea_results <- run_all_databases(prot_normall_ranked[[comp_name]], dataset_id, gsea_results)
+}
+
+for (comp_name in names(prot_agenorm_ranked)) {
+  dataset_id <- paste0("Prot_agenorm_", comp_name)
+  gsea_results <- run_all_databases(prot_agenorm_ranked[[comp_name]], dataset_id, gsea_results)
+}
+
+saveRDS(gsea_results, EXTENDED_GSEA_NESTED_BUILD)
+
+gsea_counts <- do.call(rbind, lapply(names(gsea_results), function(db) {
+  do.call(rbind, lapply(names(gsea_results[[db]]), function(id) {
+    df <- as.data.frame(gsea_results[[db]][[id]])
+    data.frame(database = db, dataset = id, n_tested = nrow(df),
+               n_fdr_0.05 = sum(df$p.adjust < 0.05, na.rm = TRUE),
+               stringsAsFactors = FALSE)
+  }))
+}))
+print(gsea_counts)
+message("Wrote ", basename(EXTENDED_GSEA_NESTED_BUILD), " to ", dirname(EXTENDED_GSEA_NESTED_BUILD),
+        " (", length(gsea_results$hallmark), " datasets per database). The pipeline reads the shipped ",
+        "copy, ", EXTENDED_GSEA_NESTED, ", see config.R.")
+```
+
+# 7. Session info
+
+```{r session_info}
+sessionInfo()
+```

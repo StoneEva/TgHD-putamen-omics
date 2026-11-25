@@ -1,0 +1,19 @@
+# RStudio and R session files
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+
+# knit outputs and Python caches
+*.html
+*_files/
+*.knit.md
+__pycache__/
+*.pyc
+
+# local re-run comparison reports
+compare_report_*.tsv
+
+# inputs that are not shipped (see README section 4)
+data/external/Human.MitoCarta3.0.xls
+data/external/Overview_of_project_samples_with_analyses_pig_database.xlsx

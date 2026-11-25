@@ -1,0 +1,683 @@
+---
+title: "rnaseq_DE_exploratory"
+output: html_document
+---
+
+Exploratory companion of 01_rnaseq_DE/rnaseq_DE.Rmd. Nothing downstream reads what these
+chunks produce. The manuscript PCA and volcano panels are drawn by the fig1 script from
+the saved objects, and the manuscript enrichment is GSEA in later stages. These chunks
+are kept as the quality-control plots, volcano plots, contrast overlaps and
+over-representation analysis that were run on the way there.
+
+Run 01_rnaseq_DE/rnaseq_DE.Rmd first. This file reads its saved objects and runs alone.
+
+# 1. Setup
+
+```{r setup, warning = TRUE, message = TRUE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE, fig.width = 10, fig.height = 8)
+
+## Shared configuration. Finds the project root and defines every folder.
+.config <- c("config.R", "../config.R", "../../config.R", "scripts_public/config.R")
+.config <- .config[file.exists(.config)][1]
+if (is.na(.config)) stop("config.R not found. Run from the project root or from scripts_public/.")
+source(.config)
+
+library(DESeq2)
+library(biomaRt)
+library(clusterProfiler)
+library(enrichplot)
+library(org.Hs.eg.db)
+library(ReactomePA)
+library(ggplot2)
+library(ggrepel)
+library(dplyr)
+
+# Output folders for the exploratory plots and the ORA results.
+dir.create(file.path(BASE_DIR, "plots"), showWarnings = FALSE)
+dir.create(file.path(BASE_DIR, "pathway_results"), showWarnings = FALSE)
+
+# Ensembl release for the ortholog cache query, the same constant as in rnaseq_DE.Rmd.
+# NA queries the current release. Set it to the Ensembl release used, see README.
+ENSEMBL_RELEASE <- NA
+
+connect_ensembl <- function(dataset, host) {
+  if (is.na(ENSEMBL_RELEASE)) {
+    useMart("ensembl", dataset = dataset, host = host)
+  } else {
+    useEnsembl(biomart = "genes", dataset = dataset, version = ENSEMBL_RELEASE)
+  }
+}
+```
+
+# 2. Load the objects saved by rnaseq_DE.Rmd
+
+```{r load_saved_objects}
+.de <- "01_rnaseq_DE/rnaseq_DE.Rmd"
+
+results_all_annotated <- read_required(file.path(SAVED_OBJECTS, "results_all_annotated.rds"), producer = .de)
+results_4yo_annotated <- read_required(file.path(SAVED_OBJECTS, "results_4yo_annotated.rds"), producer = .de)
+results_8yo_annotated <- read_required(file.path(SAVED_OBJECTS, "results_8yo_annotated.rds"), producer = .de)
+results_wt_aging_annotated <- read_required(file.path(SAVED_OBJECTS, "results_wt_aging_annotated.rds"), producer = .de)
+results_tg_progression_annotated <- read_required(file.path(SAVED_OBJECTS, "results_tg_progression_annotated.rds"), producer = .de)
+results_interaction_annotated <- read_required(file.path(SAVED_OBJECTS, "results_interaction_annotated.rds"), producer = .de)
+
+metadata <- read_required(file.path(SAVED_OBJECTS, "sample_metadata.rds"), producer = .de)
+count_data_filtered <- read_required(file.path(SAVED_OBJECTS, "count_data_filtered.rds"), producer = .de)
+dds_all <- read_required(file.path(SAVED_OBJECTS, "dds_all.rds"), producer = .de)
+dds_8yo <- read_required(file.path(SAVED_OBJECTS, "dds_8yo.rds"), producer = .de)
+
+metadata_4yo <- metadata[metadata$age_group == "4yo", ]
+metadata_8yo <- metadata[metadata$age_group == "8yo", ]
+metadata_wt <- metadata[metadata$genotype == "wt", ]
+metadata_tg <- metadata[metadata$genotype == "tg", ]
+
+# rnaseq_DE.Rmd saves dds_all, dds_8yo and dds_interaction only. The three other DESeq2
+# objects the PCA chunk plots are rebuilt here with the same designs and the same fit.
+dds_4yo <- DESeq(DESeqDataSetFromMatrix(
+  countData = count_data_filtered[, metadata_4yo$sample_id],
+  colData = metadata_4yo,
+  design = ~ genotype
+), quiet = TRUE)
+
+dds_wt_aging <- DESeq(DESeqDataSetFromMatrix(
+  countData = count_data_filtered[, metadata_wt$sample_id],
+  colData = metadata_wt,
+  design = ~ age_group
+), quiet = TRUE)
+
+dds_tg_progression <- DESeq(DESeqDataSetFromMatrix(
+  countData = count_data_filtered[, metadata_tg$sample_id],
+  colData = metadata_tg,
+  design = ~ age_group
+), quiet = TRUE)
+
+message("Loaded six result tables, metadata, counts and dds_all, dds_8yo from ", SAVED_OBJECTS,
+        ". Rebuilt dds_4yo, dds_wt_aging, dds_tg_progression.")
+```
+
+# 3. Quality control plots (PCA and library sizes)
+
+```{r quality_control_plots}
+# Function to create comprehensive PCA plots
+create_pca_plot <- function(dds, title, metadata_subset) {
+  vst_data <- vst(dds, blind = FALSE)
+  pca_data <- plotPCA(vst_data, intgroup = c("genotype", "age_group"), returnData = TRUE)
+  pca_data$sample_id <- rownames(pca_data)
+
+  # Add replicate information for labeling
+  if ("replicate" %in% colnames(metadata_subset)) {
+    pca_data$replicate <- metadata_subset[rownames(pca_data), "replicate"]
+    pca_data$label <- paste0(pca_data$genotype, "_", pca_data$age_group, "_", pca_data$replicate)
+  } else {
+    pca_data$label <- pca_data$sample_id
+  }
+
+  percent_var <- round(100 * attr(pca_data, "percentVar"))
+
+  p <- ggplot(pca_data, aes(x = PC1, y = PC2)) +
+    geom_point(aes(color = genotype, shape = age_group), size = 4, alpha = 0.8) +
+    geom_text(aes(label = label), hjust = 0, vjust = -0.7, size = 3) +
+    scale_color_manual(values = c("wt" = "#2E86AB", "tg" = "#A23B72")) +
+    scale_shape_manual(values = c("4yo" = 16, "8yo" = 17)) +
+    theme_bw() +
+    theme(
+      panel.grid.minor = element_blank(),
+      legend.position = "bottom",
+      plot.title = element_text(size = 14, face = "bold"),
+      plot.subtitle = element_text(size = 12)
+    ) +
+    labs(
+      title = paste("PCA:", title),
+      subtitle = paste0("PC1: ", percent_var[1], "% variance, PC2: ", percent_var[2], "% variance"),
+      x = paste0("PC1 (", percent_var[1], "%)"),
+      y = paste0("PC2 (", percent_var[2], "%)"),
+      color = "Genotype",
+      shape = "Age Group"
+    )
+
+  return(p)
+}
+
+# Create PCA plots for all analyses
+pca_all <- create_pca_plot(dds_all, "All Animals", metadata)
+pca_4yo <- create_pca_plot(dds_4yo, "4yo Animals Only", metadata_4yo)
+pca_8yo <- create_pca_plot(dds_8yo, "8yo Animals Only", metadata_8yo)
+pca_wt <- create_pca_plot(dds_wt_aging, "WT Animals - Aging Effect", metadata_wt)
+pca_tg <- create_pca_plot(dds_tg_progression, "tg Animals - Disease Progression", metadata_tg)
+
+# Display PCA plots
+print(pca_all)
+print(pca_4yo)
+print(pca_8yo)
+print(pca_wt)
+print(pca_tg)
+
+# Library size plot
+p_libsize <- ggplot(metadata, aes(x = sample_id, y = library_size_millions, fill = genotype)) +
+  geom_bar(stat = "identity", alpha = 0.8) +
+  facet_wrap(~age_group, scales = "free_x") +
+  scale_fill_manual(values = c("wt" = "#2E86AB", "tg" = "#A23B72")) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    strip.text = element_text(size = 12, face = "bold")
+  ) +
+  labs(
+    title = "Library Sizes by Sample",
+    x = "Sample",
+    y = "Total Reads (Millions)",
+    fill = "Genotype"
+  )
+
+print(p_libsize)
+
+# Save all QC plots to PDF
+pdf(file.path(BASE_DIR, "plots", "PCA_plots_all_analyses.pdf"), width = 12, height = 9)
+print(pca_all)
+print(pca_4yo)
+print(pca_8yo)
+print(pca_wt)
+print(pca_tg)
+dev.off()
+
+pdf(file.path(BASE_DIR, "plots", "Library_sizes.pdf"), width = 12, height = 8)
+print(p_libsize)
+dev.off()
+
+message("Wrote plots/PCA_plots_all_analyses.pdf and plots/Library_sizes.pdf")
+```
+
+# 4. Volcano plots, fixed and adjusted scales
+
+```{r volcano_plots}
+# Function to create volcano plot with gene labeling
+create_volcano_plot <- function(results_df, title, fixed_scales = NULL, label_genes = FALSE) {
+  # Prepare data
+  volcano_data <- results_df[!is.na(results_df$pvalue), ]
+  volcano_data$neg_log10_p <- -log10(volcano_data$pvalue)
+  volcano_data$significant <- ifelse(
+    is.na(volcano_data$padj), "Not tested",
+    ifelse(volcano_data$padj < 0.05, "Significant (FDR < 0.05)", "Not significant")
+  )
+
+  # Color scheme
+  colors <- c("Significant (FDR < 0.05)" = "#E31A1C", "Not significant" = "gray60", "Not tested" = "gray80")
+
+  # Base plot
+  p <- ggplot(volcano_data, aes(x = log2FoldChange, y = neg_log10_p)) +
+    geom_point(aes(color = significant), alpha = 0.6, size = 1) +
+    scale_color_manual(values = colors) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "red", alpha = 0.7) +
+    geom_vline(xintercept = c(-1, 1), linetype = "dashed", color = "blue", alpha = 0.7) +
+    theme_bw() +
+    theme(
+      legend.position = "bottom",
+      plot.title = element_text(size = 14, face = "bold"),
+      legend.title = element_blank()
+    ) +
+    labs(
+      title = paste("Volcano Plot:", title),
+      x = "log2 Fold Change",
+      y = "-log10(p-value)"
+    )
+
+  # Apply fixed scales if provided
+  if (!is.null(fixed_scales)) {
+    p <- p +
+      xlim(fixed_scales$x) +
+      ylim(fixed_scales$y)
+  }
+
+  # Add gene labels if requested
+  if (label_genes) {
+    # Gene scoring: |log2FC| * (-log10(padj)) for genes with baseMean > 100
+    label_data <- volcano_data[
+      !is.na(volcano_data$padj) &
+      volcano_data$padj < 0.05 &
+      volcano_data$baseMean > 100 &
+      abs(volcano_data$log2FoldChange) > 0.5,
+    ]
+
+    if (nrow(label_data) > 0) {
+      label_data$score <- abs(label_data$log2FoldChange) * (-log10(label_data$padj))
+      label_data <- label_data[order(label_data$score, decreasing = TRUE), ]
+      label_data <- head(label_data, 20)  # Top 20 genes
+
+      # Add gene labels
+      p <- p +
+        geom_point(data = label_data, aes(x = log2FoldChange, y = neg_log10_p),
+                   color = "black", size = 2) +
+        ggrepel::geom_text_repel(
+          data = label_data,
+          aes(x = log2FoldChange, y = neg_log10_p, label = gene_symbol),
+          size = 3,
+          max.overlaps = 20,
+          box.padding = 0.3,
+          point.padding = 0.3
+        )
+    }
+  }
+
+  return(p)
+}
+
+# Define fixed scales for grouped comparisons
+# Group 1: Disease effects (All, 4yo, 8yo)
+disease_xlim <- range(c(results_all_annotated$log2FoldChange,
+                       results_4yo_annotated$log2FoldChange,
+                       results_8yo_annotated$log2FoldChange), na.rm = TRUE)
+disease_ylim <- range(c(-log10(results_all_annotated$pvalue),
+                       -log10(results_4yo_annotated$pvalue),
+                       -log10(results_8yo_annotated$pvalue)), na.rm = TRUE)
+disease_scales <- list(x = disease_xlim * 1.1, y = c(0, disease_ylim[2] * 1.1))
+
+# Group 2: Aging effects (WT aging, tg progression)
+aging_xlim <- range(c(results_wt_aging_annotated$log2FoldChange,
+                     results_tg_progression_annotated$log2FoldChange), na.rm = TRUE)
+aging_ylim <- range(c(-log10(results_wt_aging_annotated$pvalue),
+                     -log10(results_tg_progression_annotated$pvalue)), na.rm = TRUE)
+aging_scales <- list(x = aging_xlim * 1.1, y = c(0, aging_ylim[2] * 1.1))
+
+# Group 3: Interaction (its own scale)
+interaction_xlim <- range(results_interaction_annotated$log2FoldChange, na.rm = TRUE)
+interaction_ylim <- range(-log10(results_interaction_annotated$pvalue), na.rm = TRUE)
+interaction_scales <- list(x = interaction_xlim * 1.1, y = c(0, interaction_ylim[2] * 1.1))
+
+# Fixed-scale volcano plots, comparable within each group
+volcano_all_fixed <- create_volcano_plot(results_all_annotated, "All Animals (tg vs wt)", disease_scales)
+volcano_4yo_fixed <- create_volcano_plot(results_4yo_annotated, "4yo Only (tg vs wt)", disease_scales)
+volcano_8yo_fixed <- create_volcano_plot(results_8yo_annotated, "8yo Only (tg vs wt)", disease_scales)
+volcano_wt_aging_fixed <- create_volcano_plot(results_wt_aging_annotated, "WT Aging (8yo vs 4yo)", aging_scales)
+volcano_tg_progression_fixed <- create_volcano_plot(results_tg_progression_annotated, "tg Progression (8yo vs 4yo)", aging_scales)
+volcano_interaction_fixed <- create_volcano_plot(results_interaction_annotated, "Interaction Effects", interaction_scales)
+
+# Adjusted-scale volcano plots with gene labels
+volcano_all_labeled <- create_volcano_plot(results_all_annotated, "All Animals (tg vs wt)", NULL, TRUE)
+volcano_4yo_labeled <- create_volcano_plot(results_4yo_annotated, "4yo Only (tg vs wt)", NULL, TRUE)
+volcano_8yo_labeled <- create_volcano_plot(results_8yo_annotated, "8yo Only (tg vs wt)", NULL, TRUE)
+volcano_wt_aging_labeled <- create_volcano_plot(results_wt_aging_annotated, "WT Aging (8yo vs 4yo)", NULL, TRUE)
+volcano_tg_progression_labeled <- create_volcano_plot(results_tg_progression_annotated, "tg Progression (8yo vs 4yo)", NULL, TRUE)
+volcano_interaction_labeled <- create_volcano_plot(results_interaction_annotated, "Interaction Effects", NULL, TRUE)
+
+# Display plots
+print(volcano_all_fixed)
+print(volcano_8yo_fixed)
+
+# Save fixed-scale volcano plots to PDF
+pdf(file.path(BASE_DIR, "plots", "Volcano_plots_FIXED_scales.pdf"), width = 12, height = 9)
+print(volcano_all_fixed)
+print(volcano_4yo_fixed)
+print(volcano_8yo_fixed)
+print(volcano_wt_aging_fixed)
+print(volcano_tg_progression_fixed)
+print(volcano_interaction_fixed)
+dev.off()
+
+# Save adjusted-scale volcano plots with gene labels to PDF
+pdf(file.path(BASE_DIR, "plots", "Volcano_plots_LABELED_genes.pdf"), width = 12, height = 9)
+print(volcano_all_labeled)
+print(volcano_4yo_labeled)
+print(volcano_8yo_labeled)
+print(volcano_wt_aging_labeled)
+print(volcano_tg_progression_labeled)
+print(volcano_interaction_labeled)
+dev.off()
+
+message("Wrote plots/Volcano_plots_FIXED_scales.pdf and plots/Volcano_plots_LABELED_genes.pdf")
+```
+
+# 5. Overlaps between contrasts
+
+```{r comparative_analysis}
+# Function to find overlapping significant genes between comparisons
+find_gene_overlaps <- function(res1, res2, name1, name2, threshold = 0.05) {
+  sig1 <- res1[!is.na(res1$padj) & res1$padj < threshold, "ensembl_gene_id"]
+  sig2 <- res2[!is.na(res2$padj) & res2$padj < threshold, "ensembl_gene_id"]
+
+  overlap <- intersect(sig1, sig2)
+  unique1 <- setdiff(sig1, sig2)
+  unique2 <- setdiff(sig2, sig1)
+
+  cat("Overlap between", name1, "and", name2, ":\n")
+  cat("  ", name1, "only:", length(unique1), "genes\n")
+  cat("  ", name2, "only:", length(unique2), "genes\n")
+  cat("  Both comparisons:", length(overlap), "genes\n\n")
+
+  return(list(overlap = overlap, unique1 = unique1, unique2 = unique2,
+              sig1_total = length(sig1), sig2_total = length(sig2)))
+}
+
+# 1. AGING vs DISEASE PROGRESSION COMPARISON
+cat("1. NORMAL AGING vs DISEASE PROGRESSION:\n")
+aging_vs_progression <- find_gene_overlaps(
+  results_wt_aging_annotated,
+  results_tg_progression_annotated,
+  "WT_Aging", "tg_Progression"
+)
+
+# Extract conserved aging genes (change with age in both WT and tg)
+conserved_aging_genes <- NULL
+if (length(aging_vs_progression$overlap) > 0) {
+  conserved_aging_genes <- results_wt_aging_annotated[
+    results_wt_aging_annotated$ensembl_gene_id %in% aging_vs_progression$overlap,
+  ]
+  conserved_aging_genes <- conserved_aging_genes[order(conserved_aging_genes$padj), ]
+  cat("Top 5 conserved aging genes:\n")
+  print(conserved_aging_genes[1:min(5, nrow(conserved_aging_genes)), c("gene_symbol", "log2FoldChange", "padj")])
+}
+
+# Extract disease-specific progression genes (tg progression only)
+disease_progression_genes <- NULL
+if (length(aging_vs_progression$unique2) > 0) {
+  disease_progression_genes <- results_tg_progression_annotated[
+    results_tg_progression_annotated$ensembl_gene_id %in% aging_vs_progression$unique2,
+  ]
+  disease_progression_genes <- disease_progression_genes[order(disease_progression_genes$padj), ]
+  cat("Top 5 disease-specific progression genes:\n")
+  print(disease_progression_genes[1:min(5, nrow(disease_progression_genes)), c("gene_symbol", "log2FoldChange", "padj")])
+}
+
+# 2. EARLY vs LATE DISEASE EFFECTS COMPARISON
+cat("2. EARLY vs LATE DISEASE EFFECTS:\n")
+early_vs_late <- find_gene_overlaps(
+  results_4yo_annotated,
+  results_8yo_annotated,
+  "4yo_tg_effects", "8yo_tg_effects"
+)
+
+# Extract persistent disease effects (significant in both ages)
+persistent_tg_effects <- NULL
+if (length(early_vs_late$overlap) > 0) {
+  persistent_tg_effects <- results_all_annotated[
+    results_all_annotated$ensembl_gene_id %in% early_vs_late$overlap,
+  ]
+  persistent_tg_effects <- persistent_tg_effects[order(persistent_tg_effects$padj), ]
+  cat("Top 5 persistent tg effects (both ages):\n")
+  print(persistent_tg_effects[1:min(5, nrow(persistent_tg_effects)), c("gene_symbol", "log2FoldChange", "padj")])
+}
+
+# Extract age-emergent disease effects (8yo only)
+age_emergent_effects <- NULL
+if (length(early_vs_late$unique2) > 0) {
+  age_emergent_effects <- results_8yo_annotated[
+    results_8yo_annotated$ensembl_gene_id %in% early_vs_late$unique2,
+  ]
+  age_emergent_effects <- age_emergent_effects[order(age_emergent_effects$padj), ]
+  cat("Top 5 age-emergent tg effects (8yo only):\n")
+  print(age_emergent_effects[1:min(5, nrow(age_emergent_effects)), c("gene_symbol", "log2FoldChange", "padj")])
+}
+
+# 3. INTERACTION ANALYSIS INTERPRETATION
+cat("3. INTERACTION EFFECTS INTERPRETATION:\n")
+interaction_sig <- results_interaction_annotated[
+  !is.na(results_interaction_annotated$padj) & results_interaction_annotated$padj < 0.05,
+]
+
+if (nrow(interaction_sig) > 0) {
+  cat("Significant interaction effects:", nrow(interaction_sig), "genes\n")
+  cat("Positive interactions (disease worsens with age):", sum(interaction_sig$log2FoldChange > 0), "\n")
+  cat("Negative interactions (disease improves with age):", sum(interaction_sig$log2FoldChange < 0), "\n")
+
+  # Top interaction genes
+  interaction_sig <- interaction_sig[order(abs(interaction_sig$log2FoldChange), decreasing = TRUE), ]
+  cat("Top 5 interaction effects:\n")
+  print(interaction_sig[1:min(5, nrow(interaction_sig)), c("gene_symbol", "log2FoldChange", "padj", "direction")])
+}
+
+# Create summary table for overlaps
+overlap_summary <- data.frame(
+  Comparison = c(
+    "WT aging genes (8yo vs 4yo)",
+    "tg progression genes (8yo vs 4yo)",
+    "Conserved aging (both WT and tg)",
+    "Disease-specific progression (tg only)",
+    "4yo tg effects (early disease)",
+    "8yo tg effects (late disease)",
+    "Persistent tg effects (both ages)",
+    "Age-emergent tg effects (8yo only)",
+    "Interaction effects (age-dependent)"
+  ),
+  Gene_Count = c(
+    sum(results_wt_aging_annotated$padj < 0.05, na.rm = TRUE),
+    sum(results_tg_progression_annotated$padj < 0.05, na.rm = TRUE),
+    length(aging_vs_progression$overlap),
+    length(aging_vs_progression$unique2),
+    sum(results_4yo_annotated$padj < 0.05, na.rm = TRUE),
+    sum(results_8yo_annotated$padj < 0.05, na.rm = TRUE),
+    length(early_vs_late$overlap),
+    length(early_vs_late$unique2),
+    sum(results_interaction_annotated$padj < 0.05, na.rm = TRUE)
+  )
+)
+
+print(overlap_summary)
+```
+
+# 6. Over-representation analysis (GO, KEGG, Reactome)
+
+## 6.1 Pig to human ortholog cache
+
+```{r cache_human_orthologs}
+# Fetches the full pig to human ortholog table once and caches it for the ORA below.
+# The mirrors are tried in order. When none connects the chunk stops instead of leaving
+# the cache stale or missing.
+mirrors <- c("https://useast.ensembl.org", "https://asia.ensembl.org",
+             "https://www.ensembl.org")
+
+pig_mart <- NULL
+for (mirror in mirrors) {
+  pig_mart <- tryCatch(
+    connect_ensembl("sscrofa_gene_ensembl", host = mirror),
+    error = function(e) { message("Mirror ", mirror, " failed: ", e$message); NULL }
+  )
+  if (!is.null(pig_mart)) break
+}
+
+if (is.null(pig_mart)) {
+  stop("No Ensembl mirror reachable for the ortholog cache. Tried: ", paste(mirrors, collapse = ", "))
+}
+
+all_orthologs <- getBM(
+  attributes = c("ensembl_gene_id", "hsapiens_homolog_ensembl_gene",
+                 "hsapiens_homolog_associated_gene_name"),
+  mart = pig_mart
+)
+all_orthologs <- all_orthologs[all_orthologs$hsapiens_homolog_ensembl_gene != "", ]
+
+saveRDS(all_orthologs, file.path(SAVED_OBJECTS, "pig_human_orthologs_cache.rds"))
+message("Wrote ", nrow(all_orthologs), " ortholog mappings to saved_objects/pig_human_orthologs_cache.rds")
+```
+
+## 6.2 Gene lists per contrast
+
+```{r pathway_setup}
+ortho_cache <- read_required(file.path(SAVED_OBJECTS, "pig_human_orthologs_cache.rds"),
+                             producer = "the cache_human_orthologs chunk of this file")
+
+# Function to convert pig genes to human orthologs for pathway analysis
+convert_pig_to_human <- function(pig_ensembl_ids) {
+  result <- ortho_cache[ortho_cache$ensembl_gene_id %in% pig_ensembl_ids, ]
+  result <- result[result$hsapiens_homolog_ensembl_gene != "", ]
+  message("Converted ", length(pig_ensembl_ids), " pig genes to ", nrow(result), " human ortholog rows")
+  return(result)
+}
+
+# Function to prepare gene lists for pathway analysis
+prepare_gene_lists_for_pathways <- function(results_df, comparison_name, pval_cutoff = 0.05, fc_cutoff = 0.5) {
+  # Get significant genes
+  sig_genes <- results_df[!is.na(results_df$padj) & results_df$padj < pval_cutoff, ]
+
+  if (nrow(sig_genes) == 0) {
+    message(comparison_name, ": no significant genes, no gene lists")
+    return(NULL)
+  }
+
+  # Create different gene lists for pathway analysis
+  gene_lists <- list(
+    all_significant = sig_genes$ensembl_gene_id,
+    upregulated = sig_genes[sig_genes$log2FoldChange > fc_cutoff, "ensembl_gene_id"],
+    downregulated = sig_genes[sig_genes$log2FoldChange < -fc_cutoff, "ensembl_gene_id"],
+    high_effect = sig_genes[abs(sig_genes$log2FoldChange) > 1, "ensembl_gene_id"]
+  )
+
+  # Remove empty lists
+  gene_lists <- gene_lists[sapply(gene_lists, length) > 0]
+
+  message(comparison_name, ": ", paste(names(gene_lists), sapply(gene_lists, length),
+                                       sep = " = ", collapse = ", "))
+
+  return(gene_lists)
+}
+
+# Prepare gene lists for main comparisons
+gene_lists_all <- prepare_gene_lists_for_pathways(results_all_annotated, "All Animals")
+gene_lists_4yo <- prepare_gene_lists_for_pathways(results_4yo_annotated, "4yo Only")
+gene_lists_8yo <- prepare_gene_lists_for_pathways(results_8yo_annotated, "8yo Only")
+gene_lists_wt_aging <- prepare_gene_lists_for_pathways(results_wt_aging_annotated, "WT Aging")
+gene_lists_tg_progression <- prepare_gene_lists_for_pathways(results_tg_progression_annotated, "tg Progression")
+gene_lists_interaction <- prepare_gene_lists_for_pathways(results_interaction_annotated, "Interaction")
+```
+
+## 6.3 Enrichment and plots
+
+```{r pathway_analysis}
+# Function to run pathway analysis for a single gene list. Any error in a query stops
+# the chunk, a gene list that is too small is skipped with a message.
+run_pathway_enrichment <- function(gene_lists, comparison_name, output_dir = file.path(BASE_DIR, "pathway_results")) {
+  if (is.null(gene_lists) || length(gene_lists) == 0) {
+    message(comparison_name, ": no gene lists provided")
+    return(NULL)
+  }
+
+  # Create output directory
+  comp_dir <- file.path(output_dir, gsub("[^A-Za-z0-9]", "_", comparison_name))
+  if (!dir.exists(comp_dir)) dir.create(comp_dir, recursive = TRUE)
+
+  pathway_results <- list()
+
+  for (list_name in names(gene_lists)) {
+    message(comparison_name, ", ", list_name, ": n = ", length(gene_lists[[list_name]]))
+
+    if (length(gene_lists[[list_name]]) < 5) {
+      message("  Too few genes (< 5) for pathway analysis")
+      next
+    }
+
+    # Convert to human orthologs
+    orthologs <- convert_pig_to_human(gene_lists[[list_name]])
+
+    if (is.null(orthologs) || nrow(orthologs) == 0) {
+      message("  No human orthologs found")
+      next
+    }
+
+    human_genes <- unique(orthologs$hsapiens_homolog_ensembl_gene)
+
+    if (length(human_genes) < 5) {
+      message("  Too few human orthologs (", length(human_genes), ")")
+      next
+    }
+
+    # Convert to Entrez IDs for pathway analysis
+    entrez_ids <- bitr(human_genes, fromType = "ENSEMBL", toType = "ENTREZID",
+                       OrgDb = org.Hs.eg.db, drop = TRUE)
+
+    if (nrow(entrez_ids) < 5) {
+      message("  Too few Entrez IDs found")
+      next
+    }
+
+    message("  ", nrow(entrez_ids), " Entrez IDs for analysis")
+
+    # GO Biological Process enrichment
+    go_bp <- enrichGO(
+      gene = entrez_ids$ENTREZID,
+      OrgDb = org.Hs.eg.db,
+      ont = "BP",
+      pAdjustMethod = "BH",
+      pvalueCutoff = 0.05,
+      qvalueCutoff = 0.2,
+      readable = TRUE
+    )
+
+    # KEGG pathway enrichment
+    kegg <- enrichKEGG(
+      gene = entrez_ids$ENTREZID,
+      organism = "hsa",
+      pAdjustMethod = "BH",
+      pvalueCutoff = 0.05,
+      qvalueCutoff = 0.2
+    )
+
+    # Reactome pathway enrichment
+    reactome <- ReactomePA::enrichPathway(
+      gene = entrez_ids$ENTREZID,
+      pAdjustMethod = "BH",
+      pvalueCutoff = 0.05,
+      qvalueCutoff = 0.2,
+      readable = TRUE
+    )
+
+    # Store results
+    pathway_results[[list_name]] <- list(
+      GO_BP = go_bp,
+      KEGG = kegg,
+      Reactome = reactome,
+      gene_count = length(gene_lists[[list_name]]),
+      human_count = length(human_genes),
+      entrez_count = nrow(entrez_ids)
+    )
+
+    # Create and save enrichment plots
+    if (!is.null(go_bp) && nrow(go_bp@result) > 0) {
+      # GO BP dot plot
+      p1 <- dotplot(go_bp, showCategory = 15, font.size = 10) +
+        ggtitle(paste("GO Biological Process -", comparison_name, "-", list_name)) +
+        theme(plot.title = element_text(size = 12))
+
+      ggsave(file.path(comp_dir, paste0("GO_BP_", list_name, ".pdf")), p1, width = 12, height = 8)
+
+      # GO BP enrichment map (if enough terms)
+      if (nrow(go_bp@result) >= 3) {
+        go_bp_sim <- pairwise_termsim(go_bp)
+        p2 <- emapplot(go_bp_sim, showCategory = 15) +
+          ggtitle(paste("GO BP Network -", comparison_name, "-", list_name))
+
+        ggsave(file.path(comp_dir, paste0("GO_BP_network_", list_name, ".pdf")), p2, width = 12, height = 10)
+      }
+    }
+
+    if (!is.null(kegg) && nrow(kegg@result) > 0) {
+      p3 <- dotplot(kegg, showCategory = 15, font.size = 10) +
+        ggtitle(paste("KEGG Pathways -", comparison_name, "-", list_name)) +
+        theme(plot.title = element_text(size = 12))
+
+      ggsave(file.path(comp_dir, paste0("KEGG_", list_name, ".pdf")), p3, width = 12, height = 8)
+    }
+
+    if (!is.null(reactome) && nrow(reactome@result) > 0) {
+      p4 <- dotplot(reactome, showCategory = 15, font.size = 10) +
+        ggtitle(paste("Reactome Pathways -", comparison_name, "-", list_name)) +
+        theme(plot.title = element_text(size = 12))
+
+      ggsave(file.path(comp_dir, paste0("Reactome_", list_name, ".pdf")), p4, width = 12, height = 8)
+    }
+
+    message("  GO BP terms: ", ifelse(is.null(go_bp), 0, nrow(go_bp@result)),
+            ", KEGG pathways: ", ifelse(is.null(kegg), 0, nrow(kegg@result)),
+            ", Reactome pathways: ", ifelse(is.null(reactome), 0, nrow(reactome@result)))
+  }
+
+  return(pathway_results)
+}
+
+# Run pathway analysis for all comparisons
+pathway_all <- run_pathway_enrichment(gene_lists_all, "All_Animals")
+pathway_4yo <- run_pathway_enrichment(gene_lists_4yo, "4yo_Only")
+pathway_8yo <- run_pathway_enrichment(gene_lists_8yo, "8yo_Only")
+pathway_wt_aging <- run_pathway_enrichment(gene_lists_wt_aging, "WT_Aging")
+pathway_tg_progression <- run_pathway_enrichment(gene_lists_tg_progression, "tg_Progression")
+pathway_interaction <- run_pathway_enrichment(gene_lists_interaction, "Interaction_Effects")
+
+message("Pathway enrichment written under ", file.path(BASE_DIR, "pathway_results"))
+```

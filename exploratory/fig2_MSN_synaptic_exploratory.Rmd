@@ -1,0 +1,509 @@
+---
+title: "fig2_MSN_synaptic_exploratory"
+output: html_document
+---
+
+Chunks parked from fig2_MSN_synaptic.Rmd. Nothing downstream reads anything produced
+here. Section 1 is the striosome and matrix compartment marker dot heatmap, a figure
+that is not in the manuscript. Section 2 prints the data questions behind the Figure 3
+panels (the concordant trajectory genes, the gene heatmap composition, the marker GSEA
+per column, the protein table in use); the workbooks the original wrote are gone.
+
+```{r setup, warning = TRUE, message = TRUE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE,
+                      fig.width = 10, fig.height = 8)
+script_name <- "fig2_MSN_synaptic"
+
+## Shared configuration. Finds the project root and defines every folder.
+.config <- c("config.R", "../config.R", "../../config.R", "scripts_public/config.R")
+.config <- .config[file.exists(.config)][1]
+if (is.na(.config)) stop("config.R not found. Run from the project root or from scripts_public/.")
+source(.config)
+
+library(ComplexHeatmap)
+library(circlize)
+library(ggplot2)
+library(stringr)
+library(RColorBrewer)
+library(dplyr)
+library(tidyr)
+
+source(file.path(BASE_DIR, "scripts_public", "08_figures", "helpers", "_common_theme.R"))
+source(file.path(BASE_DIR, "scripts_public", "08_figures", "helpers", "dot_heatmap_aesthetics.R"))
+source(file.path(BASE_DIR, "scripts_public", "08_figures", "helpers", "gsea_dot_heatmap_utils.R"))
+source(file.path(BASE_DIR, "scripts_public", "08_figures", "helpers", "heatmap_save_utils.R"))
+source(file.path(BASE_DIR, "scripts_public", "08_figures", "helpers", "gene_symbol_dedup.R"))
+source(file.path(BASE_DIR, "scripts_public", "08_figures", "helpers", "pathway_redundancy_utils.R"))
+
+FIG2_OUTPUT <- file.path(FIG_DIR, "fig2_MSN_synaptic", "output")
+dir.create(FIG2_OUTPUT, showWarnings = FALSE, recursive = TRUE)
+
+# ---- Inputs, the same reads as sections 2.1 to 2.5 of fig2_MSN_synaptic.Rmd ----
+marker_genesets <- read_required(MARKER_SETS_RDS,
+                                 producer = "03_markers/markers_to_GSEA_lists.Rmd")
+marker_geneset_metadata <- read_required(MARKER_META_RDS,
+                                         producer = "03_markers/markers_to_GSEA_lists.Rmd")
+stopifnot(all(c("set_name", "n_genes") %in% names(marker_geneset_metadata)))
+
+gsea_custom <- read_required(file.path(GSEA_DIR, "gsea_custom_all.rds"),
+                             producer = "04_gsea/gsea_main.Rmd")
+
+marker_gsea_list <- list()
+for (dataset in names(gsea_custom)) {
+  for (comparison in names(gsea_custom[[dataset]])) {
+    result <- gsea_custom[[dataset]][[comparison]]
+    if (!inherits(result, "gseaResult")) {
+      stop("gsea_custom_all.rds: ", dataset, " / ", comparison, " is not a gseaResult")
+    }
+    df <- as.data.frame(result)
+    if (nrow(df) == 0) {
+      message("  marker GSEA ", dataset, " / ", comparison, ": no rows")
+      next
+    }
+    df$Dataset <- dataset
+    df$Comparison <- comparison
+    df$Dataset_Comparison <- paste0(dataset, "_", comparison)
+    marker_gsea_list[[paste0(dataset, "_", comparison)]] <- df
+  }
+}
+
+marker_gsea_combined <- bind_rows(marker_gsea_list) %>%
+  mutate(
+    Tier = case_when(
+      str_detect(ID, "_core$") ~ "core",
+      str_detect(ID, "_standard$") ~ "standard",
+      str_detect(ID, "_extended$") ~ "extended",
+      TRUE ~ "unknown"
+    ),
+    Marker_Name = str_remove(ID, "_(core|standard|extended)$"),
+    Significant = p.adjust < 0.05,
+    Direction = ifelse(NES > 0, "Up", "Down")
+  )
+
+small_sets <- marker_geneset_metadata %>%
+  filter(n_genes < 5) %>%
+  pull(set_name)
+marker_gsea_combined <- marker_gsea_combined %>%
+  filter(!ID %in% small_sets)
+
+pub_mapping <- c(
+  "rnaseq_4yo" = "RNA_4yo",
+  "prot_agenorm_4yo" = "Prot_4yo",
+  "rnaseq_8yo" = "RNA_8yo",
+  "prot_agenorm_old" = "Prot_8yo"
+)
+
+results_4yo <- drop_duplicate_symbol_copies(
+  read_required(file.path(SAVED_OBJECTS, "results_4yo_annotated.rds"),
+                producer = "01_rnaseq_DE/rnaseq_DE.Rmd"),
+  what = "results_4yo")
+results_8yo <- drop_duplicate_symbol_copies(
+  read_required(file.path(SAVED_OBJECTS, "results_8yo_annotated.rds"),
+                producer = "01_rnaseq_DE/rnaseq_DE.Rmd"),
+  what = "results_8yo")
+
+prot_4yo <- read_required(file.path(SAVED_OBJECTS, "prot_4yo_results_age_normalized.rds"),
+                          producer = "02_proteomics_DE/proteomics_DE.Rmd")
+prot_8yo <- read_required(file.path(SAVED_OBJECTS, "prot_old_results_age_normalized.rds"),
+                          producer = "02_proteomics_DE/proteomics_DE.Rmd")
+stopifnot(all(c("gene_symbol", "logFC") %in% names(prot_4yo)),
+          all(c("gene_symbol", "logFC") %in% names(prot_8yo)))
+prot_4yo <- prot_4yo %>% dplyr::select(gene_symbol, log2FC = logFC)
+prot_8yo <- prot_8yo %>% dplyr::select(gene_symbol, log2FC = logFC)
+```
+
+# 1. Striatal compartment marker dot heatmap (striosome and matrix)
+
+Standalone figure, not part of the Fig. 3A cell-type panel. Sets Striosome_standard
+and Matrix_standard (03_markers/add_compartment_marker_sets.R). Style as Panel A1 so
+the two read as a pair, but with its own NES limits (+-4) and its own size scale.
+
+```{r compartment_dot_heatmap}
+# Same 4-column publication mapping as Panel A1
+pub_mapping_comp <- c(
+  "rnaseq_4yo"       = "RNA_4yo",
+  "prot_agenorm_4yo" = "Prot_4yo",
+  "rnaseq_8yo"       = "RNA_8yo",
+  "prot_agenorm_old" = "Prot_8yo"
+)
+
+compartment_order <- c("Striosome", "Matrix")
+
+comp_data <- marker_gsea_combined %>%
+  dplyr::filter(Tier == "standard") %>%
+  dplyr::filter(Marker_Name %in% compartment_order) %>%
+  dplyr::filter(Dataset_Comparison %in% names(pub_mapping_comp)) %>%
+  dplyr::mutate(
+    Plot_Column = pub_mapping_comp[Dataset_Comparison],
+    Plot_Column = factor(Plot_Column, levels = c("RNA_4yo", "Prot_4yo", "RNA_8yo", "Prot_8yo")),
+    Significant = p.adjust < 0.05,
+    Sig_Nominal = pvalue < 0.05 & p.adjust >= 0.05
+  )
+
+# Guard: never silently skip if the compartment sets are absent from the GSEA
+found_comp <- intersect(compartment_order, unique(comp_data$Marker_Name))
+missing_comp <- setdiff(compartment_order, found_comp)
+if (length(missing_comp) > 0) {
+  warning("Compartment GSEA: missing set(s) [", paste(missing_comp, collapse = ", "),
+          "] in marker_gsea_combined. Re-run add_compartment_marker_sets.R and the marker GSEA.")
+}
+if (length(found_comp) == 0) {
+  stop("Compartment GSEA: neither Striosome nor Matrix found at standard tier. ",
+       "Confirm the master marker DB was patched and gsea_custom_all.rds re-run.")
+}
+
+available_comp <- intersect(compartment_order, found_comp)
+comp_data <- comp_data %>%
+  dplyr::mutate(Marker_Name = factor(Marker_Name, levels = rev(available_comp)))
+
+n_comp <- length(available_comp)
+cat("  Compartment sets plotted:", paste(available_comp, collapse = ", "), "\n")
+cat("  Comparisons:", length(unique(comp_data$Plot_Column)), "\n")
+
+# Quick direction sanity check (expected: both broadly DOWN, no strio/matrix split)
+comp_dir <- comp_data %>%
+  dplyr::group_by(Marker_Name) %>%
+  dplyr::summarise(mean_NES = round(mean(NES, na.rm = TRUE), 2),
+                   n_sig = sum(Significant, na.rm = TRUE), .groups = "drop")
+cat("  Mean NES by set (sig columns):\n")
+print(as.data.frame(comp_dir))
+
+# Size encoding identical to A1
+comp_data <- comp_data %>%
+  dplyr::mutate(
+    neg_log_fdr = pmin(-log10(p.adjust + 1e-10), 8),
+    size_val    = sqrt(neg_log_fdr)
+  )
+
+p_comp <- ggplot(comp_data, aes(x = Plot_Column, y = Marker_Name))
+
+grid_data_comp <- data.frame(
+  Marker_Name = factor(available_comp, levels = rev(available_comp))
+)
+p_comp <- p_comp + geom_segment(
+  data = grid_data_comp,
+  aes(x = 0.6, xend = 4.4, y = Marker_Name, yend = Marker_Name),
+  color = "grey85", linewidth = 0.15, inherit.aes = FALSE
+)
+
+nonsig_comp <- comp_data %>% dplyr::filter(!Significant & !Sig_Nominal)
+if (nrow(nonsig_comp) > 0) {
+  p_comp <- p_comp + geom_point(data = nonsig_comp, color = "grey85", size = 1.0, shape = 16)
+}
+nominal_comp <- comp_data %>% dplyr::filter(Sig_Nominal)
+if (nrow(nominal_comp) > 0) {
+  p_comp <- p_comp + geom_point(
+    data = nominal_comp, aes(size = size_val),
+    color = "grey70", alpha = 0.6, shape = 16
+  )
+}
+sig_comp <- comp_data %>% dplyr::filter(Significant)
+if (nrow(sig_comp) > 0) {
+  p_comp <- p_comp + geom_point(
+    data = sig_comp, aes(color = NES, size = size_val), shape = 16
+  )
+}
+
+p_comp <- p_comp + scale_color_gradient2(
+  low = "#2166AC", mid = "white", high = "#B2182B", midpoint = 0,
+  limits = c(-4, 4), oob = scales::squish,
+  name = "NES",
+  guide = guide_colorbar(order = 1, barwidth = 0.8, barheight = 4)
+)
+p_comp <- p_comp + scale_size_continuous(
+  range = c(1.2, 4.8),
+  limits = c(sqrt(1.3), sqrt(8)),
+  breaks = sqrt(c(2, 4, 6)),
+  labels = c("2", "4", "6"),
+  name = expression(-log[10](FDR)),
+  guide = guide_legend(order = 2, override.aes = list(color = "grey50"))
+)
+p_comp <- p_comp + scale_x_discrete(expand = expansion(mult = c(0.08, 0.08)), drop = FALSE)
+p_comp <- p_comp + scale_y_discrete(expand = expansion(mult = c(0.06, 0.06)),
+                                    labels = function(x) gsub("_", " ", x))
+p_comp <- p_comp + geom_vline(xintercept = 2.5, linetype = "dashed", color = "grey60", linewidth = 0.4)
+
+header_y1_c <- n_comp + 1.2
+header_y2_c <- n_comp + 0.5
+p_comp <- p_comp +
+  annotate("text", x = 1.5, y = header_y1_c, label = "4y",     size = 2.8, fontface = "bold") +
+  annotate("text", x = 3.5, y = header_y1_c, label = "8y/7-8y", size = 2.8, fontface = "bold") +
+  annotate("text", x = 1,   y = header_y2_c, label = "RNA",  size = 2.2) +
+  annotate("text", x = 2,   y = header_y2_c, label = "Prot", size = 2.2) +
+  annotate("text", x = 3,   y = header_y2_c, label = "RNA",  size = 2.2) +
+  annotate("text", x = 4,   y = header_y2_c, label = "Prot", size = 2.2)
+
+p_comp <- p_comp +
+  labs(
+    title = "Striatal compartment marker enrichment",
+    subtitle = "TgHD vs WT",
+    x = NULL, y = NULL
+  ) +
+  theme_minimal(base_size = 9) +
+  theme(
+    plot.title = element_text(face = "bold", size = 10, hjust = 0.5, margin = margin(b = 2)),
+    plot.subtitle = element_text(size = 8, hjust = 0.5, color = "grey40", margin = margin(b = 4)),
+    axis.text.x = element_blank(),
+    axis.text.y = element_text(size = 7, margin = margin(r = 2)),
+    axis.ticks = element_blank(),
+    panel.grid = element_blank(),
+    panel.border = element_rect(color = "grey60", fill = NA, linewidth = 0.4),
+    legend.position = "right",
+    legend.box = "vertical",
+    legend.title = element_text(size = 7),
+    legend.text = element_text(size = 6),
+    legend.key.size = unit(0.3, "cm"),
+    legend.margin = margin(l = 2),
+    plot.margin = margin(t = 15, r = 5, b = 5, l = 5)
+  ) +
+  coord_cartesian(
+    clip = "off",
+    xlim = c(0.5, 4.5),
+    ylim = c(0.5, n_comp + 1.8)
+  )
+
+# Compact dimensions for a 2-row heatmap
+plot_height_comp <- max(2.4, 1.4 + n_comp * 0.4)
+plot_width_comp  <- 4
+
+ggsave(
+  file.path(FIG2_OUTPUT, paste0("fig2_compartment_GSEA_", script_name, ".pdf")),
+  p_comp, width = plot_width_comp, height = plot_height_comp
+)
+ggsave(
+  file.path(FIG2_OUTPUT, paste0("fig2_compartment_GSEA_", script_name, ".png")),
+  p_comp, width = plot_width_comp, height = plot_height_comp, dpi = 300
+)
+
+cat("  Saved: fig2_compartment_GSEA (", plot_width_comp, " x ",
+    round(plot_height_comp, 2), ")\n", sep = "")
+print(p_comp)
+```
+
+# 2. Data questions behind the Figure 3 panels
+
+The two helpers are copies of the ones in fig2_MSN_synaptic.Rmd (Panel B and Panel E).
+The questions run find_concordant_genes() with top_n = 10 while the drawn panels use
+top_n = 8, so the printed lists hold up to two genes per marker that are not in the
+plotted panels. Microglia is listed here although its trajectories belong with the
+immune figure and are not drawn.
+
+```{r data_questions}
+key_markers_concordant <- c("D2_MSN", "D1_MSN", "Oligodendrocyte", "Microglia")
+
+find_concordant_genes <- function(marker_name,
+                                   tier = "standard",
+                                   marker_genesets,
+                                   results_8yo,
+                                   prot_8yo,
+                                   min_abs_lfc = 0.3,
+                                   top_n = 10) {
+
+ set_name <- paste0(marker_name, "_", tier)
+
+ if (!set_name %in% names(marker_genesets)) {
+   stop("Panel B: marker set not found: ", set_name)
+ }
+
+ genes <- marker_genesets[[set_name]]
+
+ rna_8yo <- results_8yo %>%
+   dplyr::filter(gene_symbol %in% genes) %>%
+   dplyr::select(gene_symbol, log2FC_RNA = log2FoldChange, padj_RNA = padj) %>%
+   dplyr::distinct(gene_symbol, .keep_all = TRUE)
+
+ prot_8yo_clean <- prot_8yo %>%
+   dplyr::rename(log2FC_Prot = log2FC) %>%
+   dplyr::filter(gene_symbol %in% genes) %>%
+   dplyr::select(gene_symbol, log2FC_Prot) %>%
+   dplyr::distinct(gene_symbol, .keep_all = TRUE)
+
+ merged <- rna_8yo %>%
+   dplyr::inner_join(prot_8yo_clean, by = "gene_symbol") %>%
+   dplyr::mutate(
+     Direction_RNA = ifelse(log2FC_RNA > 0, "Up", "Down"),
+     Direction_Prot = ifelse(log2FC_Prot > 0, "Up", "Down"),
+     Concordant = Direction_RNA == Direction_Prot,
+     Combined_Signal = sqrt(log2FC_RNA^2 + log2FC_Prot^2),
+     Passes_Filter = abs(log2FC_RNA) >= min_abs_lfc | abs(log2FC_Prot) >= min_abs_lfc
+   )
+
+ concordant_genes <- merged %>%
+   dplyr::filter(Concordant, Passes_Filter) %>%
+   dplyr::arrange(desc(Combined_Signal)) %>%
+   dplyr::slice_head(n = top_n)
+
+ message(sprintf("  %s: %d genes in set, %d with RNA and protein, %d concordant, %d pass |log2FC| >= %s and are kept",
+                 marker_name, length(genes), nrow(merged), sum(merged$Concordant),
+                 nrow(concordant_genes), min_abs_lfc))
+
+ if (nrow(concordant_genes) == 0) {
+   stop("Panel B: no concordant gene for ", marker_name, ", the panel cannot be drawn")
+ }
+
+ return(concordant_genes)
+}
+
+prepare_gene_heatmap_data <- function(marker_name, tier = "standard") {
+
+  set_name <- paste0(marker_name, "_", tier)
+
+  if (!set_name %in% names(marker_genesets)) {
+    stop("Panel E: marker set not found: ", set_name)
+  }
+
+  genes <- marker_genesets[[set_name]]
+
+  gene_data <- data.frame(gene_symbol = genes, stringsAsFactors = FALSE)
+
+  match_4yo <- results_4yo %>%
+    filter(gene_symbol %in% genes) %>%
+    select(gene_symbol, log2FC_Young_R = log2FoldChange, padj_Young_R = padj) %>%
+    distinct(gene_symbol, .keep_all = TRUE)
+  gene_data <- gene_data %>% left_join(match_4yo, by = "gene_symbol")
+
+  match_8yo <- results_8yo %>%
+    filter(gene_symbol %in% genes) %>%
+    select(gene_symbol, log2FC_Old_R = log2FoldChange, padj_Old_R = padj) %>%
+    distinct(gene_symbol, .keep_all = TRUE)
+  gene_data <- gene_data %>% left_join(match_8yo, by = "gene_symbol")
+
+  match_prot_4yo <- prot_4yo %>%
+    dplyr::rename(log2FC_Young_P = log2FC) %>%
+    filter(gene_symbol %in% genes) %>%
+    select(gene_symbol, log2FC_Young_P) %>%
+    distinct(gene_symbol, .keep_all = TRUE)
+  gene_data <- gene_data %>% left_join(match_prot_4yo, by = "gene_symbol")
+
+  match_prot_8yo <- prot_8yo %>%
+    dplyr::rename(log2FC_Old_P = log2FC) %>%
+    filter(gene_symbol %in% genes) %>%
+    select(gene_symbol, log2FC_Old_P) %>%
+    distinct(gene_symbol, .keep_all = TRUE)
+  gene_data <- gene_data %>% left_join(match_prot_8yo, by = "gene_symbol")
+
+  return(gene_data)
+}
+
+# ---- Q1: Panel B trajectory gene lists per marker ----
+cat("Q1: Concordant trajectory genes per marker\n\n")
+
+trajectory_questions <- list()
+
+for (marker in key_markers_concordant) {
+  concordant <- find_concordant_genes(
+    marker_name = marker,
+    tier = "standard",
+    marker_genesets = marker_genesets,
+    results_8yo = results_8yo,
+    prot_8yo = prot_8yo,
+    min_abs_lfc = 0.3,
+    top_n = 10
+  )
+
+  if (!is.null(concordant) && nrow(concordant) > 0) {
+    cat(sprintf("\n  %s: %d concordant genes selected for trajectory plot\n", marker, nrow(concordant)))
+    cat("  Selection criteria: concordant RNA-Prot direction at 8y, |log2FC| >= 0.3 in at least one layer\n")
+    cat("  Ranked by combined signal strength: sqrt(log2FC_RNA^2 + log2FC_Prot^2)\n\n")
+
+    for (i in seq_len(nrow(concordant))) {
+      row <- concordant[i, ]
+      rna_sig <- if (!is.na(row$padj_RNA) && row$padj_RNA < 0.05) "***" else "ns"
+      cat(sprintf("    %2d. %-12s  RNA: LFC=%+6.3f padj=%s (%s)  |  Prot: LFC=%+6.3f  |  Direction: %s  |  Combined=%.3f\n",
+                  i, row$gene_symbol,
+                  row$log2FC_RNA,
+                  ifelse(is.na(row$padj_RNA), "NA", sprintf("%.2e", row$padj_RNA)),
+                  rna_sig,
+                  row$log2FC_Prot,
+                  row$Direction_RNA,
+                  row$Combined_Signal))
+    }
+
+    trajectory_questions[[marker]] <- concordant
+  } else {
+    cat(sprintf("\n  %s: No concordant genes found\n", marker))
+  }
+}
+
+# ---- Q2: Panel E heatmap gene counts per marker ----
+cat("\n\nQ2: Gene-level heatmap composition per marker\n\n")
+
+heatmap_markers <- c("D2_MSN", "D1_MSN", "MSN_all", "Oligodendrocyte", "Microglia")
+heatmap_questions <- list()
+
+for (marker in heatmap_markers) {
+  gene_data <- prepare_gene_heatmap_data(marker, tier = "standard")
+
+  if (!is.null(gene_data) && nrow(gene_data) > 0) {
+    n_total <- nrow(gene_data)
+
+    # Count genes with data in each column
+    n_rna_4y <- if ("log2FC_Young_R" %in% names(gene_data)) sum(!is.na(gene_data$log2FC_Young_R)) else 0
+    n_rna_8y <- if ("log2FC_Old_R" %in% names(gene_data)) sum(!is.na(gene_data$log2FC_Old_R)) else 0
+    n_prot_4y <- if ("log2FC_Young_P" %in% names(gene_data)) sum(!is.na(gene_data$log2FC_Young_P)) else 0
+    n_prot_8y <- if ("log2FC_Old_P" %in% names(gene_data)) sum(!is.na(gene_data$log2FC_Old_P)) else 0
+
+    # Count significant genes (RNA FDR < 0.05)
+    n_sig_4y <- if ("padj_Young_R" %in% names(gene_data)) sum(!is.na(gene_data$padj_Young_R) & gene_data$padj_Young_R < 0.05) else 0
+    n_sig_8y <- if ("padj_Old_R" %in% names(gene_data)) sum(!is.na(gene_data$padj_Old_R) & gene_data$padj_Old_R < 0.05) else 0
+
+    cat(sprintf("  %s (standard): %d genes total\n", marker, n_total))
+    cat(sprintf("    RNA 4y: %d genes, %d FDR<0.05\n", n_rna_4y, n_sig_4y))
+    cat(sprintf("    RNA 8y: %d genes, %d FDR<0.05\n", n_rna_8y, n_sig_8y))
+    cat(sprintf("    Prot 4y: %d genes detected\n", n_prot_4y))
+    cat(sprintf("    Prot 7-8y: %d genes detected\n", n_prot_8y))
+
+    # Direction summary at 8y
+    if ("log2FC_Old_R" %in% names(gene_data)) {
+      sig_8y <- gene_data %>% dplyr::filter(!is.na(padj_Old_R) & padj_Old_R < 0.05)
+      if (nrow(sig_8y) > 0) {
+        n_up <- sum(sig_8y$log2FC_Old_R > 0, na.rm = TRUE)
+        n_down <- sum(sig_8y$log2FC_Old_R < 0, na.rm = TRUE)
+        cat(sprintf("    8y RNA DEGs: %d up, %d down\n", n_up, n_down))
+      }
+    }
+    cat("\n")
+
+    heatmap_questions[[marker]] <- gene_data
+  }
+}
+
+# ---- Q3: GSEA significance summary for A1/A2 markers ----
+cat("Q3: GSEA significance for all A1/A2 markers\n\n")
+
+all_a1_markers <- marker_gsea_combined %>%
+  dplyr::filter(Tier == "standard") %>%
+  dplyr::filter(Dataset_Comparison %in% names(pub_mapping)) %>%
+  dplyr::mutate(
+    Plot_Column = pub_mapping[Dataset_Comparison]
+  ) %>%
+  dplyr::select(Marker_Name, Plot_Column, NES, pvalue, p.adjust) %>%
+  dplyr::arrange(Marker_Name, Plot_Column)
+
+for (m in unique(all_a1_markers$Marker_Name)) {
+  sub <- all_a1_markers %>% dplyr::filter(Marker_Name == m)
+  cat(sprintf("  %s:\n", m))
+  for (j in seq_len(nrow(sub))) {
+    sig_flag <- dplyr::case_when(
+      sub$p.adjust[j] < 0.001 ~ "***",
+      sub$p.adjust[j] < 0.01 ~ "**",
+      sub$p.adjust[j] < 0.05 ~ "*",
+      sub$pvalue[j] < 0.05 ~ "(nominal)",
+      TRUE ~ "ns"
+    )
+    cat(sprintf("    %-10s  NES=%+5.2f  FDR=%.3f  %s\n",
+                sub$Plot_Column[j], sub$NES[j], sub$p.adjust[j], sig_flag))
+  }
+  cat("\n")
+}
+
+# ---- Q4: Protein data source confirmation ----
+cat("Q4: Protein data source\n\n")
+cat("  prot_8yo is prot_old_results_age_normalized.rds (7.5yo + 8yo combined)\n")
+cat("  Number of proteins:", nrow(prot_8yo), "\n")
+gene_col_q4 <- intersect(c("gene_symbol", "Gene", "Gene.Symbol", "SYMBOL"), names(prot_8yo))[1]
+if (!is.na(gene_col_q4)) {
+  cat("  Unique gene symbols:", length(unique(prot_8yo[[gene_col_q4]])), "\n")
+}
+cat("\n")
+```

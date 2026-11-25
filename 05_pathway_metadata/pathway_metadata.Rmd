@@ -1,0 +1,2227 @@
+---
+title: "Pathway metadata and biology themes"
+output: html_document
+---
+
+# Pathway metadata and biology themes
+
+Builds one table of every pathway tested in the GSEA stage, across KEGG (pig and
+human), GO BP and GO CC (pig and human), Reactome, Hallmark, WikiPathways and
+MitoCarta. Each row carries the pathway name, the KEGG BRITE class where there is
+one, which dataset and comparison tested the pathway, and a curated biology theme
+(`Master_Theme`, 31 themes) with an HD relevance flag. The figure scripts and the
+supplementary tables script select pathways by `Master_Theme` from this table.
+
+Inputs. `GSEA_master_results.rds` from the GSEA script (KEGG, GO and Reactome as
+nested gseaResult objects) and the extended GSEA flat table `EXTENDED_GSEA_FLAT`
+from config.R (Hallmark, WikiPathways, MitoCarta), the same file the figure scripts
+read.
+
+Outputs, all in `PATHWAY_META_DIR`. `master_pathway_metadata_<script_name>.rds`
+(`PATHWAY_META_RDS` in config.R, the one file read downstream), one rds per
+database, `master_theme_keywords_<script_name>.rds` (the keyword table) and one
+xlsx with the same tables, the full keyword reference, a theme by database count,
+the unclassified pathways and the pathways that match more than one theme.
+
+Cache and first run. Pathway names and descriptions come from the KEGG REST API,
+from GO.db and from reactome.db. The fetched tables are cached as five `*_raw.rds`
+files. The five files the manuscript metadata was built from, fetched on
+2026-02-18 for the pathway IDs the GSEA held at that time, are shipped in
+`scripts_public/data/pathway_metadata_cache/` (`PATHWAY_META_CACHE_DIR`, README
+section 4.7) and are read first. A fetch, made only when no cache file exists or
+`FORCE_REDOWNLOAD` is `TRUE`, writes to `PATHWAY_META_DIR/cache/` and never
+touches the shipped copy. It takes about 300 KEGG requests (one per 0.1 s, a few
+minutes) and reads the GO.db and reactome.db packages installed in the session.
+The KEGG release and the GO.db and reactome.db versions of the February fetch are
+not recorded. KEGG names and the GO and Reactome builds move on, so a fresh fetch
+can give slightly different names and therefore a different `Master_Theme` for a
+few pathways.
+
+The cache carries the metadata of the pathways tested in February 2026. The GSEA
+was re-run in July 2026 (Spectronaut v21 proteomics), and the manuscript metadata,
+built on 2026-04-08, was never refreshed for it. So a pathway that entered the
+results after February has no row in the metadata and is drawn as `Other` by the
+figure scripts, and a few cached pathways are no longer tested. On every cache hit
+the cached IDs are compared with the IDs in the current GSEA results and the
+differences are printed as a warning, naming the IDs. The cache is kept as it is,
+because the manuscript was made from it. Set `FORCE_REDOWNLOAD <- TRUE` in the
+setup chunk to fetch every table again for the current IDs.
+
+# 1. Setup
+
+```{r setup, warning = TRUE, message = TRUE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = TRUE)
+
+## Shared configuration. Finds the project root and defines every folder.
+.config <- c("config.R", "../config.R", "../../config.R", "scripts_public/config.R")
+.config <- .config[file.exists(.config)][1]
+if (is.na(.config)) stop("config.R not found. Run from the project root or from scripts_public/.")
+source(.config)
+
+library(GO.db)
+library(AnnotationDbi)
+library(KEGGREST)
+library(reactome.db)
+library(dplyr)
+library(tidyr)
+library(writexl)
+
+# Every output name carries this stem. Seven downstream scripts read
+# master_pathway_metadata_260211_pathway_metadata_unified.rds by name, so it stays.
+script_name <- "260211_pathway_metadata_unified"
+output_dir  <- PATHWAY_META_DIR
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Cache of the fetched pathway names, five *_raw.rds files. The shipped copies in
+# PATHWAY_META_CACHE_DIR (the February 2026 fetch the manuscript used) are read
+# first. A fetch is made only when no copy exists or FORCE_REDOWNLOAD is TRUE, and
+# it writes to cache_dir, never to the shipped folder.
+FORCE_REDOWNLOAD <- FALSE
+cache_dir <- file.path(PATHWAY_META_DIR, "cache")
+dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
+
+cache_path <- function(name) {
+  shipped <- file.path(PATHWAY_META_CACHE_DIR, name)
+  if (!FORCE_REDOWNLOAD && file.exists(shipped)) shipped else file.path(cache_dir, name)
+}
+
+# A cached table carries the pathway IDs it was fetched for. Every cache hit
+# compares them with the IDs just taken from the GSEA results and prints the
+# differences as a warning, naming the IDs, so a GSEA re-run cannot leave new
+# pathways without metadata unnoticed (they are drawn as "Other" in every figure).
+# The cache is not changed, see the header.
+check_cache_ids <- function(cached_ids, current_ids, what, cache_file) {
+  missing <- setdiff(current_ids, cached_ids)
+  stale   <- setdiff(cached_ids, current_ids)
+  show <- function(ids) {
+    if (length(ids) == 0) return("none")
+    paste0(paste(head(ids, 25), collapse = ", "),
+           if (length(ids) > 25) paste0(" and ", length(ids) - 25, " more") else "")
+  }
+  if (length(missing) > 0 || length(stale) > 0) {
+    warning("The cached ", what, " metadata (", basename(cache_file), ") was fetched for a ",
+            "different set of pathway IDs than the current GSEA results hold. ",
+            length(missing), " current IDs have no cached metadata and are drawn as Other ",
+            "downstream: ", show(missing), ". ", length(stale),
+            " cached IDs are no longer tested: ", show(stale), ". ",
+            "The cache is kept as it is, the manuscript metadata was built from it. ",
+            "Set FORCE_REDOWNLOAD <- TRUE in the setup chunk to fetch every table again ",
+            "for the current IDs.", call. = FALSE, immediate. = TRUE)
+  }
+  invisible(list(missing = missing, stale = stale))
+}
+```
+
+# 2. Load GSEA results
+
+```{r load_gsea_data}
+# Standard GSEA (KEGG pig and human, GO BP and CC pig and human, Reactome). One
+# nested list of gseaResult objects, database, then dataset, then comparison. The
+# GO entries hold a list with GO_BP and GO_CC.
+gsea_master <- read_required(file.path(GSEA_DIR, "GSEA_master_results.rds"),
+                             producer = "04_gsea/gsea_main.Rmd")
+stopifnot(all(c("kegg_pig", "kegg_human", "go_pig", "go_human", "reactome") %in% names(gsea_master)))
+
+# Extended GSEA (Hallmark, WikiPathways, MitoCarta) as the flat table the figure
+# scripts read. The original run read saved_objects/260210_GSEA_new3_all_results_master.rds,
+# a file no script in the pipeline writes. EXTENDED_GSEA_FLAT (the _v21 table) holds
+# the same Hallmark, WikiPathways and MitoCarta pathway IDs, because the gene sets did
+# not change between the two GSEA runs, so the metadata rows built from it are the
+# same. This has to be confirmed once by comparing the Pathway_ID sets of the two
+# files (see the README).
+# EXTENDED_GSEA_FLAT is the shipped copy of the manuscript run (README section 4.6).
+gsea_extended_master <- read_required(EXTENDED_GSEA_FLAT)
+stopifnot(all(c("Database", "ID", "Description", "Dataset") %in% names(gsea_extended_master)))
+
+for (db in c("kegg_pig", "kegg_human", "go_pig", "go_human", "reactome")) {
+  message(db, ": datasets ", paste(names(gsea_master[[db]]), collapse = ", "))
+}
+db_counts <- table(gsea_extended_master$Database)
+message("Extended GSEA table: ", nrow(gsea_extended_master), " rows (",
+        paste(names(db_counts), as.integer(db_counts), collapse = ", "), ")")
+```
+
+# 3. Extract pathway IDs
+
+```{r extract_pathway_ids}
+# Unique pathway IDs per database, over every dataset and comparison that tested them.
+extract_ids_from_enrichResult <- function(enrich_result) {
+  if (is.null(enrich_result)) return(character(0))
+  df <- as.data.frame(enrich_result)
+  if (nrow(df) == 0) return(character(0))
+  stopifnot("ID" %in% colnames(df))
+  unique(df$ID)
+}
+
+all_pathway_ids <- list(
+  KEGG_pig = character(0),
+  KEGG_human = character(0),
+  GO_BP_pig = character(0),
+  GO_BP_human = character(0),
+  GO_CC_pig = character(0),
+  GO_CC_human = character(0),
+  Reactome = character(0),
+  Hallmark = character(0),
+  WikiPathways = character(0),
+  MitoCarta = character(0)
+)
+
+# --- KEGG ---
+for (dataset in names(gsea_master$kegg_pig)) {
+  for (comparison in names(gsea_master$kegg_pig[[dataset]])) {
+    ids <- extract_ids_from_enrichResult(gsea_master$kegg_pig[[dataset]][[comparison]])
+    all_pathway_ids$KEGG_pig <- unique(c(all_pathway_ids$KEGG_pig, ids))
+  }
+}
+
+for (dataset in names(gsea_master$kegg_human)) {
+  for (comparison in names(gsea_master$kegg_human[[dataset]])) {
+    ids <- extract_ids_from_enrichResult(gsea_master$kegg_human[[dataset]][[comparison]])
+    all_pathway_ids$KEGG_human <- unique(c(all_pathway_ids$KEGG_human, ids))
+  }
+}
+
+# --- GO BP and GO CC ---
+for (dataset in names(gsea_master$go_pig)) {
+  for (comparison in names(gsea_master$go_pig[[dataset]])) {
+    go_data <- gsea_master$go_pig[[dataset]][[comparison]]
+
+    if (!is.null(go_data$GO_BP)) {
+      ids <- extract_ids_from_enrichResult(go_data$GO_BP)
+      all_pathway_ids$GO_BP_pig <- unique(c(all_pathway_ids$GO_BP_pig, ids))
+    }
+    if (!is.null(go_data$GO_CC)) {
+      ids <- extract_ids_from_enrichResult(go_data$GO_CC)
+      all_pathway_ids$GO_CC_pig <- unique(c(all_pathway_ids$GO_CC_pig, ids))
+    }
+  }
+}
+
+for (dataset in names(gsea_master$go_human)) {
+  for (comparison in names(gsea_master$go_human[[dataset]])) {
+    go_data <- gsea_master$go_human[[dataset]][[comparison]]
+
+    if (!is.null(go_data$GO_BP)) {
+      ids <- extract_ids_from_enrichResult(go_data$GO_BP)
+      all_pathway_ids$GO_BP_human <- unique(c(all_pathway_ids$GO_BP_human, ids))
+    }
+    if (!is.null(go_data$GO_CC)) {
+      ids <- extract_ids_from_enrichResult(go_data$GO_CC)
+      all_pathway_ids$GO_CC_human <- unique(c(all_pathway_ids$GO_CC_human, ids))
+    }
+  }
+}
+
+# --- Reactome ---
+for (dataset in names(gsea_master$reactome)) {
+  for (comparison in names(gsea_master$reactome[[dataset]])) {
+    ids <- extract_ids_from_enrichResult(gsea_master$reactome[[dataset]][[comparison]])
+    all_pathway_ids$Reactome <- unique(c(all_pathway_ids$Reactome, ids))
+  }
+}
+
+# --- Hallmark, WikiPathways, MitoCarta ---
+hallmark_ids <- gsea_extended_master %>%
+  filter(Database == "Hallmark") %>%
+  pull(ID) %>%
+  unique()
+all_pathway_ids$Hallmark <- hallmark_ids
+
+wiki_ids <- gsea_extended_master %>%
+  filter(Database == "WikiPathways") %>%
+  pull(ID) %>%
+  unique()
+all_pathway_ids$WikiPathways <- wiki_ids
+
+mito_ids <- gsea_extended_master %>%
+  filter(Database == "MitoCarta") %>%
+  pull(ID) %>%
+  unique()
+all_pathway_ids$MitoCarta <- mito_ids
+
+# Unique IDs per database
+print(sapply(all_pathway_ids, length))
+
+kegg_pig_ids <- all_pathway_ids$KEGG_pig
+kegg_human_ids <- all_pathway_ids$KEGG_human
+go_bp_pig_ids <- all_pathway_ids$GO_BP_pig
+go_bp_human_ids <- all_pathway_ids$GO_BP_human
+go_cc_pig_ids <- all_pathway_ids$GO_CC_pig
+go_cc_human_ids <- all_pathway_ids$GO_CC_human
+reactome_human_ids <- all_pathway_ids$Reactome
+```
+
+# 4. Theme keyword table
+
+The 31 biology themes and the keywords that place a pathway in each of them. The
+same table is used for every database, so one theme name means the same thing in
+KEGG, GO, Reactome and the MSigDB collections.
+
+```{r define_master_themes}
+# Keyword matching is done by assign_master_theme() below, which lowercases the
+# pathway name, replaces underscores with spaces and strips the HALLMARK_ and WP_
+# prefixes before searching, so every keyword is written in lowercase with spaces.
+# The sub-comments name the database whose naming convention a keyword targets.
+
+master_theme_keywords <- list(
+  
+  # ---------------------------------------------------------------------------
+  # SYNAPTIC (2 themes)
+  # ---------------------------------------------------------------------------
+  
+  "Synaptic_Transmission" = c(
+    # Neurotransmitter-specific
+    "glutamatergic", "dopaminergic", "gabaergic", "gaba-ergic", "serotonergic",
+    "cholinergic", "adrenergic", "purinergic", "glycinergic",
+    # General transmission
+    "synaptic transmission", "trans-synaptic", "chemical synapse",
+    "neurotransmitter release", "neurotransmitter secretion", "neurotransmitter transport",
+    "synaptic vesicle cycle", "synaptic vesicle exocytosis", "vesicle-mediated transport in synapse",
+    "synaptic plasticity", "long-term potentiation", "long-term depression",
+    "retrograde endocannabinoid", "neuroactive ligand",
+    # Reactome specific
+    "transmission across chemical synapses", "neurotransmitter release cycle",
+    "neurotransmitter receptors and postsynaptic",
+    "glutamate neurotransmitter", "dopamine neurotransmitter", "serotonin neurotransmitter",
+    "gaba synthesis", "norepinephrine neurotransmitter",
+    "neurexins and neuroligins", "protein-protein interactions at synapses",
+    # DARPP-32, the MSN marker
+    "darpp-32", "darpp32",
+    # Reactome names
+    "activation of gabab", "gaba receptor activation",
+    "kainate receptor", "p2y purinoceptor",
+    "activation of ca-permeable kainate",
+    # GPCR neurotransmitter receptors and synapse maturation
+    "glutamate receptor signaling", "dopamine receptor signaling",
+    "serotonin receptor signaling", "acetylcholine receptor signaling",
+    "metabotropic glutamate", "synapse maturation",
+    "maintenance of synapse", "synapse structure"
+  ),
+  
+  "Synaptic_Structure" = c(
+    # Structural components
+    "postsynaptic density", "postsynaptic specialization", "postsynaptic membrane",
+    "presynaptic membrane", "presynaptic active zone", "synaptic membrane",
+    "dendritic spine", "neuron spine", "synaptic cleft",
+    "synapse assembly", "synapse organization", "postsynapse organization",
+    "asymmetric synapse", "excitatory synapse", "inhibitory synapse",
+    "ribbon synapse", "calyx of held", "schaffer collateral",
+    "parallel fiber to purkinje", "hippocampal mossy fiber",
+    # Structural proteins
+    "postsynaptic cytoskeleton", "presynaptic cytosol", "postsynaptic cytosol",
+    # Synapse pruning
+    "synapse pruning", "modification of synaptic structure",
+    # GO_CC names, dendrite and axon subcompartments
+    "apical dendrite", "dendrite cytoplasm", "dendrite membrane",
+    "axon terminus", "distal axon", "axon cytoplasm",
+    "dense core granule", "astrocyte projection",
+    # Also caught by a Tier 1 rule in assign_master_theme()
+    "dendritic tree", "dendritic shaft"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # ION CHANNELS & CALCIUM
+  # ---------------------------------------------------------------------------
+  
+  "Ion_Channel_Calcium" = c(
+    # Calcium specific
+    "calcium signaling", "calcium channel", "calcium-mediated", "ca2+",
+    "calmodulin", "cam pathway", "camk",
+    "l-type voltage-gated calcium", "voltage-gated calcium",
+    "calcium ion import", "calcium ion transmembrane",
+    "release of sequestered calcium", "cytosolic calcium",
+    # Other ion channels
+    "potassium channel", "sodium channel", "cation channel",
+    "ion channel complex", "voltage-gated potassium", "voltage-gated sodium",
+    "membrane potential", "action potential", "depolarisation", "depolarization",
+    # Ion transport
+    "potassium ion transmembrane", "sodium ion transmembrane",
+    "chloride transmembrane", "chloride transport",
+    "inorganic cation transmembrane", "inorganic anion transmembrane",
+    "proton transmembrane", "monoatomic ion",
+    "cation import", "ion import", "cation transport",
+    "inorganic ion transmembrane", "inorganic ion import",
+    # Transporters
+    "transmembrane transporter complex", "transporter complex",
+    "ion channel transport", "inwardly rectifying",
+    # Reactome specific
+    "phase 0 - rapid depolarisation", "potassium channels", "phase 2 - plateau",
+    # GO_CC names, receptor complexes
+    "gaba receptor complex", "gaba-a receptor", "gabab receptor",
+    "cation-transporting atpase"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # MITOCHONDRIAL & ENERGY
+  # ---------------------------------------------------------------------------
+  
+  "Mitochondrial_Energy" = c(
+    # OXPHOS
+    "oxidative phosphorylation", "respiratory chain", "electron transport",
+    "respiratory electron", "aerobic respiration",
+    "complex i biogenesis", "complex ii assembly", "complex iii assembly", 
+    "complex iv assembly", "complex v assembly",
+    "nadh dehydrogenase", "succinate dehydrogenase", "cytochrome c oxidase", "atp synthase",
+    # Hallmark set name (underscores are normalised to spaces before matching)
+    "reactive oxygen species pathway",
+    # TCA cycle
+    "tca cycle", "citric acid cycle", "citrate cycle",
+    # ATP metabolism
+    "atp biosynthetic", "atp metabolic", "atp transport",
+    "proton motive force", "proton-transporting atpase",
+    "energy derivation by oxidation", "generation of precursor metabolites and energy",
+    "chemiosmotic coupling",
+    # Mitochondrial structures (for GO CC)
+    "mitochondrial matrix", "mitochondrial membrane", "mitochondrial inner membrane",
+    "mitochondrial outer membrane", "cristae", "intermembrane space",
+    "mitochondrial ribosome", "mitochondrial translation",
+    "mitochondrial protein", "mitochondrial transport", "mitochondrial transmembrane",
+    "mitochondrion organization", "mitochondrial biogenesis",
+    "import into the mitochondrion", "protein localization to mitochondrion",
+    # General
+    "thermogenesis", "oxidoreductase complex",
+    "alpha-ketoacid dehydrogenase", "pyruvate metabolism",
+    # Every MitoCarta set name begins with MITOCARTA_, so this keyword places all of
+    # them here unless a Tier 1 rule fires first
+    "mitocarta"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # RIBOSOME & TRANSLATION
+  # ---------------------------------------------------------------------------
+  
+  "Ribosome_Translation" = c(
+    # Ribosome components
+    "ribosome", "ribosomal subunit", "cytosolic ribosome",
+    "small ribosomal subunit", "large ribosomal subunit",
+    "40s subunit", "60s subunit", "80s ribosome",
+    "preribosome", "small-subunit processome",
+    # Translation process
+    "translation", "protein synthesis", "peptide chain elongation",
+    "translation initiation", "translation termination", "translation elongation",
+    "eukaryotic translation", "cap-dependent translation",
+    "elongation factor", "initiation factor", "termination factor",
+    "trna", "aminoacyl-trna", "ternary complex", "43s complex",
+    "cytoplasmic translation",
+    # Reactome specific
+    "srp-dependent cotranslational", "l13a-mediated translational",
+    "selenocysteine synthesis", "selenoamino acid",
+    "viral mrna translation",
+    # Reactome names
+    "activation of the mrna upon binding",
+    # Also caught by a Tier 1 rule in assign_master_theme()
+    "ribosomal scanning", "start codon recognition"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # RNA SPLICING & PROCESSING
+  # ---------------------------------------------------------------------------
+  
+  "RNA_Splicing_Processing" = c(
+    # Splicing machinery
+    "spliceosome", "spliceosomal", "mrna splicing", "rna splicing",
+    "pre-mrna", "processing of capped intron",
+    "u2-type spliceosomal", "u12-type spliceosomal",
+    "precatalytic spliceosome", "catalytic step 2 spliceosome",
+    "prespliceosome", "tri-snrnp",
+    # snRNPs
+    "snrnp", "small nuclear ribonucleoprotein", "sm-like protein",
+    "u1 snrnp", "u2 snrnp", "u4/u6",
+    # RNA processing
+    "mrna processing", "rrna processing", "ribonucleoprotein complex biogenesis",
+    # "nmd" is not a keyword because it is a substring of "nmda"
+    "nonsense mediated decay", "nonsense-mediated decay", "exon junction complex",
+    "mrna decay", "mrna 3'-end", "mrna stability", "rna processing",
+    # RNA transport
+    "rna export", "rna transport", "rna localization",
+    "mrna export", "mrna transport", "mrna destabilization",
+    "nuclear export", "nucleocytoplasmic transport",
+    "rna catabolic", "rna destabilization",
+    "nuclear-transcribed mrna catabolic",
+    "metabolism of rna",
+    # Structures
+    "nuclear speck", "p-body", "cytoplasmic ribonucleoprotein granule",
+    # Reactome names
+    "auf1", "hnrnp"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # PROTEOSTASIS
+  # ---------------------------------------------------------------------------
+  
+  "Proteostasis" = c(
+    # Proteasome
+    "proteasome", "ubiquitin", "ubiquitination", "deubiquitin",
+    "protein degradation", "proteolysis",
+    "uch proteinase", "ub-specific processing",
+    "modification-dependent protein catabolic",
+    # Autophagy/Lysosome
+    "autophagy", "mitophagy", "lysosome", "lysosomal", "autolysosome",
+    "phagosome", "phagocytic vesicle", "vacuolar",
+    "lytic vacuole", "aggrephagy", "pexophagy",
+    # ER stress & protein folding
+    "protein folding", "chaperone", "heat shock", "hsp",
+    "unfolded protein", "er stress",
+    "protein processing in endoplasmic reticulum",
+    "cct", "tric complex", "tric/cct", "prefoldin",
+    # PTM
+    "sumoylation", "neddylation",
+    # Secretory pathway
+    "er to golgi", "golgi", "protein export", "secretory granule",
+    # Hallmark names
+    "unfolded protein response", "protein secretion",
+    # GO_CC names
+    "endoplasmic reticulum lumen", "endoplasmic reticulum membrane",
+    "endoplasmic reticulum protein"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # TRANSCRIPTION & CHROMATIN
+  # ---------------------------------------------------------------------------
+  
+  "Transcription_Chromatin" = c(
+    # Transcription
+    "transcription", "gene expression", "rna polymerase",
+    "transcription factor", "promoter", "enhancer",
+    "transcriptional regulation", "transcriptional misregulation",
+    "rna biosynthetic process",
+    # Chromatin
+    "chromatin", "histone", "chromatin remodeling", "chromatin organization",
+    "chromatin modifying", "atp-dependent chromatin",
+    "nucleosome", "heterochromatin", "euchromatin",
+    # Epigenetic
+    "epigenetic", "dna methylation", "histone modification",
+    "acetylation", "methylation",
+    # Nuclear structures
+    "nuclear matrix", "nuclear lamina", "nuclear periphery",
+    "pml body", "nuclear envelope", "nuclear body",
+    "nucleus organization", "nucleolus organization",
+    # Hallmark names
+    "myc targets", "e2f targets",
+    # Reactome names
+    "formation of rna pol ii elongation"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # CILIARY & MOTILITY
+  # ---------------------------------------------------------------------------
+  
+  "Ciliary_Motility" = c(
+    # Cilia structures
+    "cilium", "ciliary", "cilia", "motile cilium", "9+2 motile",
+    "primary cilium", "photoreceptor connecting cilium",
+    "ciliary tip", "ciliary base", "ciliary transition zone",
+    "ciliary plasm", "ciliary membrane", "ciliary basal body",
+    # Axoneme
+    "axoneme", "axonemal", "axoneme assembly",
+    "dynein axonemal", "radial spoke",
+    "intraflagellar transport", "intraciliary transport",
+    # Flagella
+    "flagellum", "flagellar", "sperm flagellum", "sperm motility",
+    # Related complexes
+    "mks complex", "bbsome",
+    # WikiPathways names
+    "bardet biedl"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # NEURODEGENERATIVE DISEASE
+  # ---------------------------------------------------------------------------
+  
+  "Neurodegenerative_Disease" = c(
+    # Specific diseases
+    "huntington", "parkinson", "alzheimer", "amyotrophic lateral sclerosis", "als",
+    "prion disease", "spinocerebellar ataxia",
+    # General
+    "neurodegeneration", "neurodegenerative",
+    "pathways of neurodegeneration",
+    # Amyloid (relevant to multiple NDs)
+    "amyloid fibril formation", "amyloid fiber",
+    # WikiPathways names
+    "duchenne muscular dystrophy"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # BEHAVIOR & COGNITION
+  # ---------------------------------------------------------------------------
+  
+  "Behavior_Cognition" = c(
+    # Learning & Memory
+    "learning", "memory", "cognitive",
+         "cognitive function", "cognitive decline", "cognitive deficit",
+         "cognitive impairment", "cognitive process",
+    "associative learning", "visual learning",
+    # Motor behavior
+    "locomotory behavior", "locomotion", "motor behavior",
+    "neuromuscular process controlling posture",
+    # Feeding
+    "feeding behavior", "eating behavior", "regulation of feeding",
+    # Fear/Defense
+    "fear response", "behavioral fear", "behavioral defense",
+    # Exploration
+    "exploration behavior", "exploratory behavior",
+    # Sensorimotor
+    "prepulse inhibition", "reflex", "startle response",
+    # Social/Reproductive behavior
+    "grooming behavior", "reproductive behavior", "mating behavior",
+    "adult behavior",
+    # Visual behavior
+    "visual behavior", "visual perception",
+    # GO_BP names, substance responses
+    "behavioral response to cocaine", "behavioral response to ethanol",
+    "behavioral response to nicotine",
+    # WikiPathways names
+    "adhd", "autism", "asd pathways"
+    # "recognition" is not a keyword because it matches DNA damage recognition and
+    # pattern recognition receptors
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # MYELINATION (HD WHITE MATTER CHANGES)
+  # ---------------------------------------------------------------------------
+  
+  "Myelination" = c(
+    # Myelination process
+    "myelination", "myelin", "demyelination",
+    "ensheathment of neurons", "axon ensheathment",
+    # Glial cells
+    "oligodendrocyte", "schwann cell",
+    # Myelin structures
+    "myelin sheath", "compact myelin",
+    "node of ranvier", "paranode", "juxtaparanode"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # ADDICTION & REWARD (DOPAMINE CIRCUITS)
+  # ---------------------------------------------------------------------------
+  
+  "Addiction_Reward" = c(
+    # Specific addictions
+    "addiction", "nicotine addiction", "cocaine addiction",
+    "morphine addiction", "amphetamine addiction", "alcoholism",
+    # Reward
+    "reward", "reward circuit",
+    # KEGG names
+    "alcoholic liver disease"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # ENDOCRINE & HORMONE
+  # ---------------------------------------------------------------------------
+  
+  "Endocrine_Hormone" = c(
+    # General hormone
+    "hormone secretion", "hormone transport", "hormone signaling",
+    "peptide hormone", "regulation of hormone",
+    # Specific hormones
+    "aldosterone", "cortisol", "insulin secretion", "glucagon",
+    "gnrh", "gonadotropin", "growth hormone",
+    "renin", "angiotensin", "thyroid", "oxytocin",
+    "prolactin", "relaxin",
+    # Steroid
+    "steroid biosynthesis", "steroidogenesis", "ovarian steroidogenesis",
+    # Endocrine system
+    "endocrine", "adrenal", "pituitary",
+    # Hallmark names
+    "androgen response", "estrogen response",
+    # KEGG names
+    "cushing syndrome", "maturity onset diabetes",
+    "progesterone-mediated oocyte",
+    # Reactome names
+    "esr-mediated signaling", "extra-nuclear estrogen", "gper1 signaling"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # CELL MIGRATION
+  # ---------------------------------------------------------------------------
+  
+  "Cell_Migration" = c(
+    # General migration
+    "cell migration", "cell motility", "chemotaxis", "taxis",
+    # Specific cell types
+    "neuron migration", "forebrain cell migration", "cerebral cortex cell migration",
+    "telencephalon cell migration", "hindbrain cell migration",
+    "leukocyte migration", "granulocyte migration", "monocyte migration",
+    "macrophage migration", "mononuclear cell migration",
+    "epithelial cell migration", "endothelial cell migration",
+    "glial cell migration", "astrocyte migration",
+    # Chemotaxis
+    "granulocyte chemotaxis", "monocyte chemotaxis", "macrophage chemotaxis",
+    # Guidance
+    "cell guidance", "directed migration",
+    # GO_BP names
+    "ameboidal-type cell migration", "cell motility involved in"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # EXTRACELLULAR MATRIX
+  # ---------------------------------------------------------------------------
+  
+  "Extracellular_Matrix" = c(
+    # ECM general
+    "extracellular matrix", "ecm organization", "ecm-receptor",
+    "external encapsulating structure",
+    # Collagen
+    "collagen", "collagen fibril", "collagen formation", "collagen degradation",
+    "collagen biosynthesis", "collagen chain trimerization",
+    # Other ECM proteins
+    "laminin", "fibronectin", "proteoglycan",
+    "syndecan", "basement membrane",
+    # ECM structures in GO_CC
+    "extracellular space", "extracellular region",
+    # Hallmark names
+    "epithelial mesenchymal transition"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # IMMUNE & INFLAMMATION
+  # ---------------------------------------------------------------------------
+  
+  "Immune_Inflammation" = c(
+    # Neuroinflammation. The priority order checks the synaptic themes first, so the
+    # WikiPathways set NEUROINFLAMMATION_AND_GLUTAMATERGIC_SIGNALING is placed here
+    # by a manual override instead
+    "neuroinflammation",
+    # Innate immunity
+    "innate immune", "toll-like receptor", "tlr", "nod-like receptor",
+    "complement", "neutrophil", "phagocytosis", "efferocytosis",
+    "natural killer", "nk cell",
+    "pattern recognition receptor", "nlrp3 inflammasome",
+    "c-type lectin", "dectin",
+    # Adaptive immunity
+    "adaptive immune", "t cell", "b cell", "antigen",
+    "mhc", "antigen processing", "antigen presentation",
+    "th1", "th2", "th17", "t cell receptor", "b cell receptor",
+    "immunoglobulin", "iga production",
+    # Cytokines
+    "cytokine", "chemokine", "interleukin", "interferon",
+    "inflammatory", "inflammation", "nf-kappa b", "nf-κb",
+    "canonical nf-kappab", "non-canonical nf-kb",
+    # General
+    "immune system", "immune response", "immune effector",
+    "leukocyte", "lymphocyte", "myeloid",
+    "hemopoiesis", "hematopoietic",
+    # Dendritic cells are immune. Dendritic tree, spine and shaft are neuronal and go
+    # to Synaptic_Structure through a Tier 1 rule
+    "dendritic cell",
+    # Hallmark names
+    "tnfa signaling", "allograft rejection",
+    # KEGG names
+    "graft-versus-host", "primary immunodeficiency",
+    "fc epsilon", "asthma", "rheumatoid arthritis", "systemic lupus",
+    # Reactome names
+    "fceri mediated", "fcgr activation", "cd28 co-stimulation",
+    "costimulation by the cd28", "downstream tcr signaling",
+    "dap12 interactions", "dap12 signaling",
+    # WikiPathways names
+    "b cell receptor signaling"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # CELL DEATH & STRESS
+  # ---------------------------------------------------------------------------
+  
+  "Cell_Death_Stress" = c(
+    # Apoptosis
+    "apoptosis", "apoptotic", "programmed cell death",
+    "caspase", "death receptor", "bcl",
+    # Other death
+    "necroptosis", "ferroptosis", "pyroptosis",
+    "regulated necrosis", "ripk1-mediated",
+    # Stress response
+    "stress response", "cellular stress", "oxidative stress",
+    "cellular response to stress", "response to starvation",
+    "hypoxia", "eif2ak4", "gcn2",
+    "detoxification", "reactive oxygen species",
+    "superoxide", "hydrogen peroxide",
+    # Senescence
+    "cellular senescence", "senescence",
+    # p53
+    "p53", "tp53",
+    # Hallmark names
+    "uv response",
+    # WikiPathways names
+    "atm signaling", "atr signaling",
+    # Reactome names
+    "cellular responses to stress", "cellular responses to stimuli",
+    "cell death signalling via nrage"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # SIGNAL TRANSDUCTION
+  # ---------------------------------------------------------------------------
+  
+  "Signal_Transduction" = c(
+    # Major pathways
+    "mapk", "map kinase", "pi3k", "akt", "ras signaling", "rap1",
+    "jak", "stat", "jak-stat",
+    "wnt signaling", "notch", "hedgehog", "tgf-beta", "tgf beta",
+    "mtor", "ampk", "hippo",
+    # GPCR
+    "gpcr", "g protein", "g-protein", "g alpha", "g beta:gamma",
+    "adenylate cyclase", "plc beta",
+    # Second messengers
+    "camp signaling", "cgmp", "phosphatidylinositol",
+    "diacylglycerol", "ip3 signaling", "pip2 hydrolysis",
+    "inositol phosphate",
+    # Kinases
+    "receptor tyrosine kinase", "protein kinase",
+    "phosphatase", "serine/threonine phosphatase",
+    "transferase activity",
+    # RHO GTPases
+    "rho gtpase", "rac1 gtpase", "cdc42 gtpase",
+    "rhoa", "rhob", "rhoc", "rho protein signal",
+    "small gtpase", "rho gtpase effector",
+    # Specific pathways
+    "erbb signaling", "foxo signaling", "hif-1 signaling",
+    "neurotrophin signaling", "il-17 signaling", "apelin signaling",
+    "pka activation", "pka-mediated", "erk1 and erk2",
+    "fgfr", "pdgf signaling", "met signaling",
+    "smoothened signaling",
+    # Specific receptor signaling names. A bare "tor signaling" is not a keyword because
+    # it is a substring of "receptor signaling"
+    "receptor signaling pathway",
+    "signaling by receptor tyrosine",
+    "signaling by wnt", "signaling by notch", "signaling by hedgehog",
+    "signaling by vegf", "signaling by egfr", "signaling by fgfr",
+    "signaling by erbb", "signaling by pdgf", "signaling by met",
+    "signaling by ntrk", "signaling by scf-kit",
+    "signaling by nuclear receptors",
+    # Hallmark names
+    "kras signaling", "wnt beta catenin",
+    # KEGG names
+    "age-rage signaling", "tnf signaling pathway", "integrin signaling",
+    "pluripotency of stem cells",
+    # Reactome names
+    "flt3 signaling", "erbb2 activates",
+    "frs2-mediated", "diseases of signal transduction",
+    "class a/1 (rhodopsin", "class b/2 (secretin", "class c/3 (metabotropic",
+    "amine ligand-binding receptors", "eicosanoid ligand-binding",
+    "degradation of axin", "degradation of beta-catenin",
+    # WikiPathways names
+    "ampactivated protein kinase", "bmp signaling", "bone morphogenic protein",
+    "cannabinoid receptor signaling", "ccl18 signaling",
+    "canonical and noncanonical tgfb"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # CYTOSKELETON & VESICLE TRANSPORT
+  # ---------------------------------------------------------------------------
+  
+  "Cytoskeleton_Transport" = c(
+    # Cytoskeleton
+    "cytoskeleton", "actin", "microtubule", "tubulin",
+    "intermediate filament", "spectrin", "ankyrin",
+    "supramolecular fiber",
+    # Motor proteins
+    "kinesin", "dynein", "myosin", "motor protein",
+    # Vesicle trafficking
+    "transport vesicle", "secretory vesicle", "vesicle tethering",
+    "vesicle docking", "vesicle coat", "endocytosis", "exocytosis",
+    "membrane trafficking", "vesicle-mediated transport",
+    "clathrin", "copi", "copii",
+    "endosome", "early endosome", "late endosome",
+    "membrane invagination", "plasma membrane invagination",
+    # Axonal transport
+    "axonal transport", "retrograde transport", "anterograde transport",
+    "dense core granule transport", "pigment granule transport",
+    # GO_CC names
+    "cell projection membrane", "cell surface",
+    "gtpase complex", "atpase complex",
+    # Reactome names
+    "binding and uptake of ligands by scavenger",
+    # Specific vesicle names. A bare "vesicle" is not a keyword because it is too broad
+    "vesicle-mediated transport", "vesicle membrane",
+    "vesicle fusion", "vesicle organization",
+    "coated vesicle", "clathrin-coated vesicle",
+    "golgi vesicle", "copi-coated vesicle"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # CELL CYCLE & DNA REPAIR
+  # ---------------------------------------------------------------------------
+  
+  "Cell_Cycle_DNA_Repair" = c(
+    # Cell cycle
+    "cell cycle", "mitosis", "meiosis", "cytokinesis",
+    "g1 phase", "s phase", "g2 phase", "m phase",
+    "g1/s transition", "g2/m transition", "g2/m checkpoint",
+    "chromosome", "kinetochore", "spindle", "centromere",
+    "sister chromatid", "condensed chromosome",
+    "mitotic anaphase", "mitotic prometaphase", "mitotic metaphase",
+    "mitotic spindle",
+    # DNA replication
+    "dna replication", "replication fork", "mcm complex",
+    "dna polymerase", "pre-replicative", "dna strand elongation",
+    "synthesis of dna", "lagging strand", "leading strand",
+    "dna biosynthetic", "dna metabolic",
+    # DNA repair
+    "dna repair", "dna damage", "double-strand break",
+    "base excision repair", "nucleotide excision repair",
+    "mismatch repair", "homologous recombination",
+    "non-homologous end joining", "nhej",
+    "fanconi anemia", "dna double strand break",
+    "dna ligation",
+    # Telomere
+    "telomere", "telomeric",
+    # Hallmark names
+    "g2m checkpoint", "e2f targets",
+    # Reactome names
+    "apc-cdc20", "apc/c:cdc20", "cdk-mediated phosphorylation",
+    "assembly of the orc", "dual incision",
+    "activation of atr in response to replication",
+    "autodegradation of cdh1"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # NEURONAL DEVELOPMENT
+  # ---------------------------------------------------------------------------
+  
+  "Neuronal_Development" = c(
+    # Axon/Dendrite
+    "axon guidance", "axonogenesis", "axon development",
+    "dendrite development", "dendrite morphogenesis", "dendrite extension",
+    "neurite", "growth cone", "axonal growth cone",
+    "neuron projection morphogenesis", "neuron projection extension",
+    "axon extension", "axonal fasciculation",
+    # Neurogenesis
+    "neurogenesis", "neuronal differentiation", "neuron differentiation",
+    "generation of neurons", "neuronal stem cell",
+    "central nervous system neuron development",
+    "forebrain generation of neurons",
+    # Glia development
+    "astrocyte differentiation", "glial cell differentiation",
+    "gliogenesis", "microglia differentiation",
+    # Guidance molecules
+    "robo", "slit", "semaphorin", "ephrin", "netrin",
+    # Adhesion molecules
+    "cell adhesion molecule", "l1cam", "ncam", "cam interaction",
+    # Brain development
+    "cerebral cortex development", "pallium development",
+    "forebrain regionalization", "hindbrain morphogenesis",
+    "neural tube development",
+    # GO_BP names
+    "appendage development", "appendage morphogenesis",
+    "nervous system process",
+    # WikiPathways names
+    "bdnf signaling", "bdnftrkb", "brainderived neurotrophic",
+    # Reactome names
+    "formation of the ureteric bud"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # CARDIOVASCULAR & MUSCLE
+  # ---------------------------------------------------------------------------
+  
+  "Cardiovascular_Muscle" = c(
+    # Cardiac
+    "cardiac", "heart", "cardiomyocyte", "cardiomyopathy",
+    "cardiac muscle contraction", "cardiac conduction",
+    "hypertrophic cardiomyopathy", "dilated cardiomyopathy",
+    "arrhythmogenic",
+    # Muscle
+    "muscle contraction", "striated muscle", "sarcomere", "sarcolemma",
+    "sarcoplasmic reticulum", "t-tubule", "muscle system process",
+    # Vascular
+    "vascular", "smooth muscle", "atherosclerosis",
+    "angiogenesis", "vasculature development", "blood vessel",
+    "endothelial cell proliferation",
+    # Hemostasis
+    "hemostasis", "coagulation", "platelet", "fibrin",
+    "complement and coagulation", "blood coagulation",
+    "thrombin", "thromboxane",
+    # Hallmark names
+    "myogenesis",
+    # WikiPathways names
+    "blood clotting cascade", "airway smooth muscle",
+    "gpvi-mediated activation cascade"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # CIRCADIAN RHYTHM
+  # ---------------------------------------------------------------------------
+  
+  "Circadian_Rhythm" = c(
+    "circadian", "circadian rhythm", "circadian entrainment",
+    "circadian clock", "bmal1", "clock gene",
+    "sleep", "wake cycle"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # SENSORY PERCEPTION
+  # ---------------------------------------------------------------------------
+  
+  "Sensory_Perception" = c(
+    "sensory perception", "sensory processing",
+    "taste transduction", "taste receptor",
+    "olfactory", "olfaction", "smell",
+    "phototransduction", "vision", "photoreceptor",
+    "auditory", "hearing", "sound", "inner hair cell", "cochlea",
+    "sensory system development",
+    # WikiPathways names
+    "age-related macular degeneration"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # INFECTIOUS DISEASE
+  # ---------------------------------------------------------------------------
+  
+  "Infectious_Disease" = c(
+    # Viral
+    "viral", "virus", "hiv", "influenza", "coronavirus", "covid",
+    "hepatitis", "herpes", "epstein-barr", "sars-cov",
+    "measles", "viral myocarditis", "viral carcinogenesis",
+    "hcmv", "rsv-host",
+    # Bacterial
+    "bacterial", "salmonella", "shigellosis", "yersinia",
+    "tuberculosis", "pertussis", "staphylococcus", "legionellosis",
+    "pathogenic escherichia", "vibrio cholerae",
+    # Parasitic
+    "malaria", "toxoplasmosis", "leishmaniasis", "chagas",
+    "trypanosomiasis", "amoebiasis", "leishmania",
+    # Reactome names
+    "cytosolic sensors of pathogen-associated dna"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # METABOLISM (non-mitochondrial)
+  # ---------------------------------------------------------------------------
+  
+  "Metabolism_Other" = c(
+    # Carbohydrate
+    "glycolysis", "gluconeogenesis", "pentose phosphate",
+    "glucose", "fructose", "galactose", "starch", "sucrose",
+    "glycogen metabolism", "carbon metabolism",
+    "carbohydrate metabolic", "metabolism of carbohydrates",
+    # Lipid
+    "fatty acid", "lipid metabolism", "cholesterol",
+    "sphingolipid", "phospholipid", "ether lipid",
+    "lipid catabolic", "lipid biosynthetic",
+    # Amino acid
+    "amino acid metabolism", "amino acid degradation",
+    "amino acid catabolic", "branched-chain amino acid",
+    "metabolism of amino acids",
+    # Nucleotide
+    "purine metabolism", "pyrimidine metabolism",
+    "nucleotide biosynthetic", "nucleotide metabolic",
+    "nucleoside", "metabolism of nucleotides",
+    # Vitamins/Cofactors
+    "vitamin", "folate", "cobalamin", "cofactor",
+    "nicotinamide nucleotide", "ubiquinone biosynthesis",
+    # Glycan
+    "glycan", "n-glycan", "o-glycan", "glycosylation",
+    # Organic acids
+    "carboxylic acid", "oxoacid metabolic", "organic acid",
+    # Hallmark names
+    "bile acid metabolism", "adipogenesis", "heme metabolism",
+    "xenobiotic metabolism", "peroxisome",
+    # KEGG names
+    "abc transporters", "amino sugar", "nucleotide sugar",
+    "biosynthesis of amino acids", "lipoic acid",
+    "bile secretion", "pancreatic secretion", "salivary secretion",
+    "protein digestion",
+    "cysteine and methionine metabolism",
+    # GO_BP names
+    "ctp biosynthetic", "ctp metabolic",
+    # Reactome names
+    "abc transporter", "abc-family proteins",
+    "amino acid transport across",
+    # WikiPathways names
+    "alanine and aspartate metabolism", "biogenic amine synthesis",
+    "tetrahydrobiopterin"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # CANCER
+  # ---------------------------------------------------------------------------
+  
+  "Cancer_Pathways" = c(
+    "cancer", "carcinoma", "leukemia", "lymphoma", "melanoma",
+    "glioma", "sarcoma", "tumor", "oncogenic", "carcinogenesis",
+    "proteoglycans in cancer", "micrornas in cancer",
+    "pathways in cancer",
+    "pten regulation",
+    # KEGG names
+    "platinum drug resistance"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # CELL JUNCTIONS
+  # ---------------------------------------------------------------------------
+  
+  "Cell_Junctions" = c(
+    "tight junction", "gap junction", "adherens junction",
+    "cell junction assembly", "cell junction organization",
+    "cell-cell junction", "cell-substrate junction",
+    "focal adhesion", "cell-cell adhesion",
+    "connexon", "connexin",
+    # Hallmark names
+    "apical junction", "apical surface",
+    # WikiPathways names
+    "alpha 6 beta 4 signaling"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # KIDNEY & EXCRETORY
+  # ---------------------------------------------------------------------------
+  
+  "Kidney_Excretory" = c(
+    "kidney development", "renal", "nephric",
+    "proximal tubule", "collecting duct",
+    "aldosterone-regulated sodium", "vasopressin",
+    "aquaporin", "water homeostasis",
+    # Reactome names
+    "defective cftr causes cystic fibrosis"
+  ),
+  
+  # ---------------------------------------------------------------------------
+  # DIABETES (kept apart from Endocrine_Hormone)
+  # ---------------------------------------------------------------------------
+  
+  "Diabetes_Metabolic_Disease" = c(
+    # Diabetes types
+    "type i diabetes", "type ii diabetes", "type 1 diabetes", "type 2 diabetes",
+    "diabetes mellitus", "diabetic complications",
+    "maturity onset diabetes",
+    # Metabolic syndrome
+    "non-alcoholic fatty liver", "nafld", "fatty liver disease",
+    # Pancreas
+    "pancreas beta cells", "beta cell"
+  )
+)
+
+message("Defined ", length(master_theme_keywords), " themes with ",
+        sum(lengths(master_theme_keywords)), " keywords")
+
+# Themes counted as HD relevant. HD_Relevant in the output is Master_Theme %in% this vector.
+hd_relevant_themes <- c(
+  # Core synaptic/neuronal
+  "Synaptic_Transmission",
+  "Synaptic_Structure", 
+  "Ion_Channel_Calcium",
+  "Neuronal_Development",
+  "Myelination",
+  
+  # Cellular machinery
+  "Mitochondrial_Energy",
+  "Ribosome_Translation",
+  "RNA_Splicing_Processing",
+  "Proteostasis",
+  "Transcription_Chromatin",
+  
+  # Cell health
+  "Cell_Death_Stress",
+  "Neurodegenerative_Disease",
+  
+  # Behavioral/circuit
+  "Behavior_Cognition",
+  "Addiction_Reward",
+  "Circadian_Rhythm",
+  
+  # Age-emergent ciliary signal in this dataset
+  "Ciliary_Motility",
+  
+  # Neuroinflammation
+  "Immune_Inflammation"
+)
+
+message(length(hd_relevant_themes), " themes flagged HD relevant")
+```
+
+# 5. Theme assignment
+
+One function places a pathway name in a theme. Tier 1 holds fixed rules for names
+the keyword search gets wrong, then the keywords are searched theme by theme in a
+priority order with the HD relevant themes first. The first theme with a matching
+keyword wins. `return_all = TRUE` lists every matching theme instead.
+
+```{r theme_assignment_function}
+assign_master_theme <- function(pathway_text, return_all = FALSE) {
+  
+  if (is.na(pathway_text) || pathway_text == "") {
+    return("Other")
+  }
+  
+  # Normalise. Lowercase, underscores to spaces, HALLMARK_ and WP_ prefixes off
+  search_text <- tolower(gsub("_", " ", pathway_text))
+  search_text <- gsub("^hallmark ", "", search_text)
+  search_text <- gsub("^wp ", "", search_text)
+  
+  matched_themes <- c()
+  
+  # Tier 1. Fixed rules for names where the keyword search in priority order gives
+  # the wrong theme. With return_all = FALSE a rule returns at once.
+
+  # NMDA receptor pathways are synaptic transmission whatever else the name holds
+  if (grepl("nmda", search_text, fixed = TRUE)) {
+    if (!return_all) return("Synaptic_Transmission")
+    matched_themes <- c(matched_themes, "Synaptic_Transmission")
+  }
+  
+  # Dendritic tree, spine and shaft are neuronal structures, not dendritic cells
+  if (grepl("dendritic tree", search_text, fixed = TRUE) ||
+      grepl("dendritic spine", search_text, fixed = TRUE) ||
+      grepl("dendritic shaft", search_text, fixed = TRUE)) {
+    if (!return_all) return("Synaptic_Structure")
+    matched_themes <- c(matched_themes, "Synaptic_Structure")
+  }
+  
+  # GABA receptor activation is synaptic transmission, not an ion channel complex
+  if (grepl("gaba receptor activation", search_text, fixed = TRUE) ||
+      grepl("gabab receptor", search_text, fixed = TRUE) ||
+      grepl("gaba b receptor", search_text, fixed = TRUE) ||
+      grepl("gaba-b receptor", search_text, fixed = TRUE)) {
+    if (!return_all) return("Synaptic_Transmission")
+    matched_themes <- c(matched_themes, "Synaptic_Transmission")
+  }
+  
+  # Ionotropic glutamate receptors are synaptic transmission
+  if (grepl("ionotropic glutamate receptor", search_text, fixed = TRUE)) {
+    if (!return_all) return("Synaptic_Transmission")
+    matched_themes <- c(matched_themes, "Synaptic_Transmission")
+  }
+  
+  # DNA damage recognition and DNA repair stay in Cell_Cycle_DNA_Repair, which the
+  # priority order would otherwise reach late
+  if (grepl("dna damage recognition", search_text, fixed = TRUE) ||
+      grepl("dna repair", search_text, fixed = TRUE) ||
+      grepl("dna ligation", search_text, fixed = TRUE)) {
+    if (!return_all) return("Cell_Cycle_DNA_Repair")
+    matched_themes <- c(matched_themes, "Cell_Cycle_DNA_Repair")
+  }
+  
+  # Non-homologous end joining
+  if (grepl("non-homologous end", search_text, fixed = TRUE) ||
+      grepl("non homologous end", search_text, fixed = TRUE)) {
+    if (!return_all) return("Cell_Cycle_DNA_Repair")
+    matched_themes <- c(matched_themes, "Cell_Cycle_DNA_Repair")
+  }
+  
+  # Antigen processing and presentation are immune even when the name mentions
+  # ubiquitination or the proteasome, which Proteostasis would otherwise catch first
+  if (grepl("antigen processing", search_text, fixed = TRUE) ||
+      grepl("antigen presentation", search_text, fixed = TRUE)) {
+    if (!return_all) return("Immune_Inflammation")
+    matched_themes <- c(matched_themes, "Immune_Inflammation")
+  }
+  
+  # Axon ensheathment is myelination
+  if (grepl("axon ensheathment", search_text, fixed = TRUE) ||
+      grepl("ensheathment of neurons", search_text, fixed = TRUE)) {
+    if (!return_all) return("Myelination")
+    matched_themes <- c(matched_themes, "Myelination")
+  }
+  
+  # Ribosomal scanning and start codon recognition are translation
+  if (grepl("ribosomal scanning", search_text, fixed = TRUE) ||
+      grepl("start codon recognition", search_text, fixed = TRUE)) {
+    if (!return_all) return("Ribosome_Translation")
+    matched_themes <- c(matched_themes, "Ribosome_Translation")
+  }
+  
+  # Tier 2 and 3. Keyword search in priority order. HD relevant themes come first,
+  # so a name that fits an HD theme and a generic theme lands in the HD theme. With
+  # return_all = TRUE every matching theme is collected, Tier 1 included.
+  
+  # Theme priority order
+  theme_priority_order <- c(
+    # HD relevant themes, most specific first
+    "Synaptic_Transmission",
+    "Synaptic_Structure",
+    "Myelination",
+    "Behavior_Cognition",
+    "Addiction_Reward",
+    "Neurodegenerative_Disease",
+    "Ion_Channel_Calcium",
+    "Mitochondrial_Energy",
+    "RNA_Splicing_Processing",
+    "Ribosome_Translation",
+    "Proteostasis",
+    "Cell_Death_Stress",
+    "Transcription_Chromatin",
+    "Neuronal_Development",
+    "Ciliary_Motility",
+    "Circadian_Rhythm",
+    "Immune_Inflammation",
+    # Other themes
+    "Signal_Transduction",
+    "Cell_Cycle_DNA_Repair",
+    "Cytoskeleton_Transport",
+    "Cell_Migration",
+    "Cardiovascular_Muscle",
+    "Extracellular_Matrix",
+    "Cell_Junctions",
+    "Sensory_Perception",
+    "Infectious_Disease",
+    "Cancer_Pathways",
+    "Metabolism_Other",
+    "Endocrine_Hormone",
+    "Kidney_Excretory",
+    "Diabetes_Metabolic_Disease"
+  )
+  
+  # One match per theme is enough
+  for (theme_name in theme_priority_order) {
+    # Skip if already matched in Tier 1
+    if (theme_name %in% matched_themes) next
+    
+    # Skip if theme not defined
+    if (!(theme_name %in% names(master_theme_keywords))) next
+    
+    keywords <- master_theme_keywords[[theme_name]]
+    
+    for (keyword in keywords) {
+      # fixed = TRUE, keywords hold characters that are special in a regex
+      if (grepl(tolower(keyword), search_text, fixed = TRUE)) {
+        if (!return_all) {
+          return(theme_name)
+        }
+        matched_themes <- c(matched_themes, theme_name)
+        break  # Move to next theme once matched
+      }
+    }
+  }
+  
+  # Remove duplicates
+  matched_themes <- unique(matched_themes)
+  
+  # Return result
+  if (length(matched_themes) == 0) {
+    return("Other")
+  }
+  
+  if (return_all) {
+    return(paste(matched_themes, collapse = "; "))
+  } else {
+    return(matched_themes[1])
+  }
+}
+```
+
+# 6. Manual overrides
+
+```{r manual_overrides}
+# Names where the keyword logic gives the wrong theme. A lowercase name fragment maps
+# to the theme it should have. Overrides are checked before the keyword tiers and only
+# for the single-theme call.
+manual_overrides <- list(
+  "neuroinflammation_and_glutamatergic" = "Immune_Inflammation",
+  "regulation of cognition" = "Behavior_Cognition",
+  "adrenergic signaling in cardiomyocytes" = "Cardiovascular_Muscle",
+  "intrinsic apoptotic signaling pathway in response to dna damage" = "Cell_Cycle_DNA_Repair"
+)
+
+# The keyword function is kept under a second name and wrapped so that the overrides
+# are checked first. With return_all = TRUE the overrides are skipped and every
+# matching theme is listed.
+assign_master_theme_original <- assign_master_theme
+
+assign_master_theme <- function(pathway_text, return_all = FALSE) {
+  if (is.na(pathway_text) || pathway_text == "") return("Other")
+  
+  search_text <- tolower(pathway_text)
+  
+  # Overrides first
+  if (!return_all) {
+    for (pattern in names(manual_overrides)) {
+      if (grepl(tolower(pattern), search_text, fixed = TRUE)) {
+        return(manual_overrides[[pattern]])
+      }
+    }
+  }
+  
+  # Then the keyword tiers
+  assign_master_theme_original(pathway_text, return_all = return_all)
+}
+
+message(length(manual_overrides), " manual overrides")
+```
+
+# 7. Dataset tracking
+
+```{r dataset_tracking_function}
+# Which dataset and comparison tested a pathway. Walks the nested GSEA list for one
+# database and returns "dataset_comparison" for every table that holds the ID. The
+# extended databases are tracked from the flat table in chunk 12 instead.
+track_pathway_in_gsea <- function(pathway_id, database, gsea_master) {
+  
+  datasets_tested <- c()
+  
+  if (database == "KEGG_pig") {
+    for (ds in names(gsea_master$kegg_pig)) {
+      for (comp in names(gsea_master$kegg_pig[[ds]])) {
+        df <- as.data.frame(gsea_master$kegg_pig[[ds]][[comp]])
+        if (nrow(df) > 0 && pathway_id %in% df$ID) {
+          datasets_tested <- c(datasets_tested, paste0(ds, "_", comp))
+        }
+      }
+    }
+  }
+  
+  if (database == "KEGG_human") {
+    for (ds in names(gsea_master$kegg_human)) {
+      for (comp in names(gsea_master$kegg_human[[ds]])) {
+        df <- as.data.frame(gsea_master$kegg_human[[ds]][[comp]])
+        if (nrow(df) > 0 && pathway_id %in% df$ID) {
+          datasets_tested <- c(datasets_tested, paste0(ds, "_", comp))
+        }
+      }
+    }
+  }
+  
+  if (database == "GO_BP_pig") {
+    for (ds in names(gsea_master$go_pig)) {
+      for (comp in names(gsea_master$go_pig[[ds]])) {
+        go_data <- gsea_master$go_pig[[ds]][[comp]]
+        if (!is.null(go_data$GO_BP)) {
+          df <- as.data.frame(go_data$GO_BP)
+          if (nrow(df) > 0 && pathway_id %in% df$ID) {
+            datasets_tested <- c(datasets_tested, paste0(ds, "_", comp))
+          }
+        }
+      }
+    }
+  }
+  
+  if (database == "GO_BP_human") {
+    for (ds in names(gsea_master$go_human)) {
+      for (comp in names(gsea_master$go_human[[ds]])) {
+        go_data <- gsea_master$go_human[[ds]][[comp]]
+        if (!is.null(go_data$GO_BP)) {
+          df <- as.data.frame(go_data$GO_BP)
+          if (nrow(df) > 0 && pathway_id %in% df$ID) {
+            datasets_tested <- c(datasets_tested, paste0(ds, "_", comp))
+          }
+        }
+      }
+    }
+  }
+  
+  if (database == "GO_CC_pig") {
+    for (ds in names(gsea_master$go_pig)) {
+      for (comp in names(gsea_master$go_pig[[ds]])) {
+        go_data <- gsea_master$go_pig[[ds]][[comp]]
+        if (!is.null(go_data$GO_CC)) {
+          df <- as.data.frame(go_data$GO_CC)
+          if (nrow(df) > 0 && pathway_id %in% df$ID) {
+            datasets_tested <- c(datasets_tested, paste0(ds, "_", comp))
+          }
+        }
+      }
+    }
+  }
+  
+  if (database == "GO_CC_human") {
+    for (ds in names(gsea_master$go_human)) {
+      for (comp in names(gsea_master$go_human[[ds]])) {
+        go_data <- gsea_master$go_human[[ds]][[comp]]
+        if (!is.null(go_data$GO_CC)) {
+          df <- as.data.frame(go_data$GO_CC)
+          if (nrow(df) > 0 && pathway_id %in% df$ID) {
+            datasets_tested <- c(datasets_tested, paste0(ds, "_", comp))
+          }
+        }
+      }
+    }
+  }
+  
+  if (database == "Reactome") {
+    for (ds in names(gsea_master$reactome)) {
+      for (comp in names(gsea_master$reactome[[ds]])) {
+        df <- as.data.frame(gsea_master$reactome[[ds]][[comp]])
+        if (nrow(df) > 0 && pathway_id %in% df$ID) {
+          datasets_tested <- c(datasets_tested, paste0(ds, "_", comp))
+        }
+      }
+    }
+  }
+  
+  return(datasets_tested)
+}
+```
+
+# 8. KEGG metadata
+
+```{r kegg_metadata}
+cache_file <- cache_path("kegg_metadata_raw.rds")
+
+if (file.exists(cache_file) && !FORCE_REDOWNLOAD) {
+  kegg_metadata <- readRDS(cache_file)
+  kegg_pig_metadata <- kegg_metadata %>% dplyr::filter(Organism == "pig")
+  kegg_human_metadata <- kegg_metadata %>% dplyr::filter(Organism == "human")
+  check_cache_ids(kegg_pig_metadata$Pathway_ID, kegg_pig_ids, "KEGG pig", cache_file)
+  check_cache_ids(kegg_human_metadata$Pathway_ID, kegg_human_ids, "KEGG human", cache_file)
+  message("KEGG metadata from cache: ", nrow(kegg_pig_metadata), " pig and ",
+          nrow(kegg_human_metadata), " human pathways")
+} else {
+  # Name, description and BRITE class of one pathway from the KEGG REST API. A failed
+  # request gives an NA row with Success = FALSE. The chunk stops below if any request
+  # failed, so no NA name is ever cached.
+  get_kegg_pathway_info <- function(pathway_id) {
+
+    tryCatch({
+      pathway_info <- keggGet(pathway_id)
+
+      if (length(pathway_info) > 0) {
+
+        pathway_name <- if (!is.null(pathway_info[[1]]$NAME)) {
+          pathway_info[[1]]$NAME
+        } else { NA }
+
+        pathway_desc <- if (!is.null(pathway_info[[1]]$DESCRIPTION)) {
+          pathway_info[[1]]$DESCRIPTION
+        } else { NA }
+
+        # BRITE hierarchy from the CLASS field, "Level 1; Level 2"
+        if (!is.null(pathway_info[[1]]$CLASS)) {
+          class_string <- pathway_info[[1]]$CLASS
+          parts <- strsplit(class_string, ";")[[1]]
+          level1 <- trimws(gsub("^[0-9]+\\s+", "", parts[1]))
+          level2 <- if (length(parts) > 1) trimws(gsub("^[0-9]+\\s+", "", parts[2])) else NA
+        } else {
+          level1 <- NA
+          level2 <- NA
+        }
+
+        return(list(
+          Name = pathway_name,
+          Description = pathway_desc,
+          BRITE_Level_1 = level1,
+          BRITE_Level_2 = level2,
+          Success = TRUE
+        ))
+      }
+
+      return(list(Name = NA, Description = NA, BRITE_Level_1 = NA, 
+                  BRITE_Level_2 = NA, Success = FALSE))
+
+    }, error = function(e) {
+      return(list(Name = NA, Description = NA, BRITE_Level_1 = NA, 
+                  BRITE_Level_2 = NA, Success = FALSE, Error = e$message))
+    })
+  }
+
+  # KEGG pig
+  kegg_pig_metadata <- data.frame(
+    Pathway_ID = kegg_pig_ids,
+    Pathway_Name = NA_character_,
+    Description = NA_character_,
+    BRITE_Level_1 = NA_character_,
+    BRITE_Level_2 = NA_character_,
+    API_Success = FALSE,
+    stringsAsFactors = FALSE
+  )
+
+  for (i in 1:nrow(kegg_pig_metadata)) {
+    info <- get_kegg_pathway_info(kegg_pig_metadata$Pathway_ID[i])
+    kegg_pig_metadata$Pathway_Name[i] <- info$Name
+    kegg_pig_metadata$Description[i] <- info$Description
+    kegg_pig_metadata$BRITE_Level_1[i] <- info$BRITE_Level_1
+    kegg_pig_metadata$BRITE_Level_2[i] <- info$BRITE_Level_2
+    kegg_pig_metadata$API_Success[i] <- info$Success
+    Sys.sleep(0.1)  # KEGG REST rate limit
+  }
+  if (any(!kegg_pig_metadata$API_Success)) {
+    stop("KEGG REST returned no record for ", sum(!kegg_pig_metadata$API_Success),
+         " pig pathway IDs: ",
+         paste(kegg_pig_metadata$Pathway_ID[!kegg_pig_metadata$API_Success], collapse = ", "))
+  }
+  message("KEGG pig: ", nrow(kegg_pig_metadata), " pathways fetched")
+
+  kegg_pig_metadata$Database <- "KEGG"
+  kegg_pig_metadata$Organism <- "pig"
+
+  kegg_pig_metadata$Tested_In_Datasets <- sapply(kegg_pig_metadata$Pathway_ID, function(id) {
+    ds <- track_pathway_in_gsea(id, "KEGG_pig", gsea_master)
+    paste(ds, collapse = ", ")
+  })
+  kegg_pig_metadata$N_Datasets_Tested <- sapply(kegg_pig_metadata$Tested_In_Datasets, function(x) {
+    if (x == "") 0 else length(strsplit(x, ", ")[[1]])
+  })
+
+  # First theme pass, stored in the cache file only. combine_metadata re-assigns every
+  # table from Pathway_Name and that second pass is what the saved master table carries.
+  kegg_pig_metadata$Master_Theme <- sapply(kegg_pig_metadata$Pathway_Name, assign_master_theme, return_all = FALSE)
+  kegg_pig_metadata$All_Themes <- sapply(kegg_pig_metadata$Pathway_Name, assign_master_theme, return_all = TRUE)
+
+  # KEGG human
+  kegg_human_metadata <- data.frame(
+    Pathway_ID = kegg_human_ids,
+    Pathway_Name = NA_character_,
+    Description = NA_character_,
+    BRITE_Level_1 = NA_character_,
+    BRITE_Level_2 = NA_character_,
+    API_Success = FALSE,
+    stringsAsFactors = FALSE
+  )
+
+  for (i in 1:nrow(kegg_human_metadata)) {
+    info <- get_kegg_pathway_info(kegg_human_metadata$Pathway_ID[i])
+    kegg_human_metadata$Pathway_Name[i] <- info$Name
+    kegg_human_metadata$Description[i] <- info$Description
+    kegg_human_metadata$BRITE_Level_1[i] <- info$BRITE_Level_1
+    kegg_human_metadata$BRITE_Level_2[i] <- info$BRITE_Level_2
+    kegg_human_metadata$API_Success[i] <- info$Success
+    Sys.sleep(0.1)
+  }
+  if (any(!kegg_human_metadata$API_Success)) {
+    stop("KEGG REST returned no record for ", sum(!kegg_human_metadata$API_Success),
+         " human pathway IDs: ",
+         paste(kegg_human_metadata$Pathway_ID[!kegg_human_metadata$API_Success], collapse = ", "))
+  }
+  message("KEGG human: ", nrow(kegg_human_metadata), " pathways fetched")
+
+  kegg_human_metadata$Database <- "KEGG"
+  kegg_human_metadata$Organism <- "human"
+
+  kegg_human_metadata$Tested_In_Datasets <- sapply(kegg_human_metadata$Pathway_ID, function(id) {
+    ds <- track_pathway_in_gsea(id, "KEGG_human", gsea_master)
+    paste(ds, collapse = ", ")
+  })
+  kegg_human_metadata$N_Datasets_Tested <- sapply(kegg_human_metadata$Tested_In_Datasets, function(x) {
+    if (x == "") 0 else length(strsplit(x, ", ")[[1]])
+  })
+
+  # First theme pass, stored in the cache file only (see above)
+  kegg_human_metadata$Master_Theme <- sapply(kegg_human_metadata$Pathway_Name, assign_master_theme, return_all = FALSE)
+  kegg_human_metadata$All_Themes <- sapply(kegg_human_metadata$Pathway_Name, assign_master_theme, return_all = TRUE)
+
+  kegg_metadata <- dplyr::bind_rows(kegg_pig_metadata, kegg_human_metadata)
+  saveRDS(kegg_metadata, cache_file)
+  message("KEGG metadata cached: ", nrow(kegg_metadata), " pathways, ", cache_file)
+}
+```
+
+# 9. GO BP metadata
+
+```{r go_bp_metadata}
+cache_file <- cache_path("go_bp_metadata_raw.rds")
+
+if (file.exists(cache_file) && !FORCE_REDOWNLOAD) {
+  go_bp_metadata <- readRDS(cache_file)
+  go_bp_pig_metadata <- go_bp_metadata %>% dplyr::filter(Organism == "pig")
+  go_bp_human_metadata <- go_bp_metadata %>% dplyr::filter(Organism == "human")
+  check_cache_ids(go_bp_pig_metadata$Pathway_ID, go_bp_pig_ids, "GO BP pig", cache_file)
+  check_cache_ids(go_bp_human_metadata$Pathway_ID, go_bp_human_ids, "GO BP human", cache_file)
+  message("GO BP metadata from cache: ", nrow(go_bp_pig_metadata), " pig and ",
+          nrow(go_bp_human_metadata), " human terms")
+} else {
+  go_bp_all_ids <- unique(c(go_bp_pig_ids, go_bp_human_ids))
+
+  # Term name and definition from GO.db
+  go_bp_terms <- AnnotationDbi::select(GO.db,
+                                        keys = go_bp_all_ids,
+                                        columns = c("GOID", "TERM", "DEFINITION"),
+                                        keytype = "GOID")
+  if (any(is.na(go_bp_terms$TERM))) {
+    warning(sum(is.na(go_bp_terms$TERM)), " GO BP IDs have no term in the installed GO.db ",
+            "and get an NA name")
+  }
+
+  go_bp_metadata_all <- data.frame(
+    Pathway_ID = go_bp_terms$GOID,
+    Pathway_Name = go_bp_terms$TERM,
+    Description = ifelse(is.na(go_bp_terms$DEFINITION), "", go_bp_terms$DEFINITION),
+    Database = "GO_BP",
+    stringsAsFactors = FALSE
+  ) %>%
+    distinct(Pathway_ID, .keep_all = TRUE)
+
+  # First theme pass on the term name plus its GO definition, stored in the cache file
+  # only. combine_metadata re-assigns every table from Pathway_Name alone and that
+  # second pass is what the saved master table carries, so the saved GO themes come
+  # from the term name, not from the definition.
+  go_bp_metadata_all$Master_Theme <- sapply(1:nrow(go_bp_metadata_all), function(i) {
+    combined_text <- paste(go_bp_metadata_all$Pathway_Name[i],
+                           go_bp_metadata_all$Description[i], sep = " ")
+    assign_master_theme(combined_text, return_all = FALSE)
+  })
+
+  go_bp_metadata_all$All_Themes <- sapply(1:nrow(go_bp_metadata_all), function(i) {
+    combined_text <- paste(go_bp_metadata_all$Pathway_Name[i],
+                           go_bp_metadata_all$Description[i], sep = " ")
+    assign_master_theme(combined_text, return_all = TRUE)
+  })
+
+  # Pig and human subsets with dataset tracking
+  go_bp_pig_metadata <- go_bp_metadata_all %>%
+    filter(Pathway_ID %in% go_bp_pig_ids) %>%
+    mutate(Organism = "pig")
+
+  go_bp_pig_metadata$Tested_In_Datasets <- sapply(go_bp_pig_metadata$Pathway_ID, function(id) {
+    ds <- track_pathway_in_gsea(id, "GO_BP_pig", gsea_master)
+    paste(ds, collapse = ", ")
+  })
+  go_bp_pig_metadata$N_Datasets_Tested <- sapply(go_bp_pig_metadata$Tested_In_Datasets, function(x) {
+    if (x == "") 0 else length(strsplit(x, ", ")[[1]])
+  })
+
+  go_bp_human_metadata <- go_bp_metadata_all %>%
+    filter(Pathway_ID %in% go_bp_human_ids) %>%
+    mutate(Organism = "human")
+
+  go_bp_human_metadata$Tested_In_Datasets <- sapply(go_bp_human_metadata$Pathway_ID, function(id) {
+    ds <- track_pathway_in_gsea(id, "GO_BP_human", gsea_master)
+    paste(ds, collapse = ", ")
+  })
+  go_bp_human_metadata$N_Datasets_Tested <- sapply(go_bp_human_metadata$Tested_In_Datasets, function(x) {
+    if (x == "") 0 else length(strsplit(x, ", ")[[1]])
+  })
+
+  go_bp_metadata <- dplyr::bind_rows(go_bp_pig_metadata, go_bp_human_metadata)
+  saveRDS(go_bp_metadata, cache_file)
+  message("GO BP metadata built and cached: ", nrow(go_bp_metadata_all), " unique terms, ",
+          nrow(go_bp_pig_metadata), " pig and ", nrow(go_bp_human_metadata), " human rows, ",
+          cache_file)
+}
+```
+
+# 10. GO CC metadata
+
+```{r go_cc_metadata}
+cache_file <- cache_path("go_cc_metadata_raw.rds")
+
+if (file.exists(cache_file) && !FORCE_REDOWNLOAD) {
+  go_cc_metadata <- readRDS(cache_file)
+  go_cc_pig_metadata <- go_cc_metadata %>% dplyr::filter(Organism == "pig")
+  go_cc_human_metadata <- go_cc_metadata %>% dplyr::filter(Organism == "human")
+  check_cache_ids(go_cc_pig_metadata$Pathway_ID, go_cc_pig_ids, "GO CC pig", cache_file)
+  check_cache_ids(go_cc_human_metadata$Pathway_ID, go_cc_human_ids, "GO CC human", cache_file)
+  message("GO CC metadata from cache: ", nrow(go_cc_pig_metadata), " pig and ",
+          nrow(go_cc_human_metadata), " human terms")
+} else {
+  go_cc_all_ids <- unique(c(go_cc_pig_ids, go_cc_human_ids))
+
+  # Term name and definition from GO.db
+  go_cc_terms <- AnnotationDbi::select(GO.db,
+                                        keys = go_cc_all_ids,
+                                        columns = c("GOID", "TERM", "DEFINITION"),
+                                        keytype = "GOID")
+  if (any(is.na(go_cc_terms$TERM))) {
+    warning(sum(is.na(go_cc_terms$TERM)), " GO CC IDs have no term in the installed GO.db ",
+            "and get an NA name")
+  }
+
+  go_cc_metadata_all <- data.frame(
+    Pathway_ID = go_cc_terms$GOID,
+    Pathway_Name = go_cc_terms$TERM,
+    Description = ifelse(is.na(go_cc_terms$DEFINITION), "", go_cc_terms$DEFINITION),
+    Database = "GO_CC",
+    stringsAsFactors = FALSE
+  ) %>%
+    distinct(Pathway_ID, .keep_all = TRUE)
+
+  # First theme pass on the term name plus its GO definition, stored in the cache file
+  # only. The same keyword table and function as for every other database, there is no
+  # separate location-based matching. combine_metadata re-assigns every table from
+  # Pathway_Name alone and that second pass is what the saved master table carries.
+  go_cc_metadata_all$Master_Theme <- sapply(1:nrow(go_cc_metadata_all), function(i) {
+    combined_text <- paste(go_cc_metadata_all$Pathway_Name[i],
+                           go_cc_metadata_all$Description[i], sep = " ")
+    assign_master_theme(combined_text, return_all = FALSE)
+  })
+
+  go_cc_metadata_all$All_Themes <- sapply(1:nrow(go_cc_metadata_all), function(i) {
+    combined_text <- paste(go_cc_metadata_all$Pathway_Name[i],
+                           go_cc_metadata_all$Description[i], sep = " ")
+    assign_master_theme(combined_text, return_all = TRUE)
+  })
+
+  # Pig and human subsets with dataset tracking
+  go_cc_pig_metadata <- go_cc_metadata_all %>%
+    filter(Pathway_ID %in% go_cc_pig_ids) %>%
+    mutate(Organism = "pig")
+
+  go_cc_pig_metadata$Tested_In_Datasets <- sapply(go_cc_pig_metadata$Pathway_ID, function(id) {
+    ds <- track_pathway_in_gsea(id, "GO_CC_pig", gsea_master)
+    paste(ds, collapse = ", ")
+  })
+  go_cc_pig_metadata$N_Datasets_Tested <- sapply(go_cc_pig_metadata$Tested_In_Datasets, function(x) {
+    if (x == "") 0 else length(strsplit(x, ", ")[[1]])
+  })
+
+  go_cc_human_metadata <- go_cc_metadata_all %>%
+    filter(Pathway_ID %in% go_cc_human_ids) %>%
+    mutate(Organism = "human")
+
+  go_cc_human_metadata$Tested_In_Datasets <- sapply(go_cc_human_metadata$Pathway_ID, function(id) {
+    ds <- track_pathway_in_gsea(id, "GO_CC_human", gsea_master)
+    paste(ds, collapse = ", ")
+  })
+  go_cc_human_metadata$N_Datasets_Tested <- sapply(go_cc_human_metadata$Tested_In_Datasets, function(x) {
+    if (x == "") 0 else length(strsplit(x, ", ")[[1]])
+  })
+
+  go_cc_metadata <- dplyr::bind_rows(go_cc_pig_metadata, go_cc_human_metadata)
+  saveRDS(go_cc_metadata, cache_file)
+  message("GO CC metadata built and cached: ", nrow(go_cc_metadata_all), " unique terms, ",
+          nrow(go_cc_pig_metadata), " pig and ", nrow(go_cc_human_metadata), " human rows, ",
+          cache_file)
+}
+```
+
+# 11. Reactome metadata
+
+```{r reactome_metadata}
+cache_file <- cache_path("reactome_metadata_raw.rds")
+
+if (file.exists(cache_file) && !FORCE_REDOWNLOAD) {
+  reactome_metadata <- readRDS(cache_file)
+  reactome_human_metadata <- reactome_metadata
+  check_cache_ids(reactome_human_metadata$Pathway_ID, reactome_human_ids, "Reactome", cache_file)
+  message("Reactome metadata from cache: ", nrow(reactome_human_metadata), " pathways")
+} else {
+  # Reactome gene sets exist for the human orthologs only
+  reactome_human_metadata <- data.frame(
+    Pathway_ID = reactome_human_ids,
+    Pathway_Name = NA_character_,
+    Database = "Reactome",
+    Organism = "human",
+    DB_Success = FALSE,
+    stringsAsFactors = FALSE
+  )
+
+  # Pathway name from reactome.db. A failed lookup leaves NA with DB_Success = FALSE.
+  # The chunk stops below if any lookup failed, so no NA name is ever cached.
+  for (i in 1:nrow(reactome_human_metadata)) {
+    pathway_id <- reactome_human_metadata$Pathway_ID[i]
+
+    tryCatch({
+      pathway_name <- suppressMessages(
+        AnnotationDbi::select(reactome.db, keys = pathway_id,
+                              columns = "PATHNAME", keytype = "PATHID")$PATHNAME
+      )
+      reactome_human_metadata$Pathway_Name[i] <- pathway_name
+      reactome_human_metadata$DB_Success[i] <- TRUE
+    }, error = function(e) {
+      reactome_human_metadata$Pathway_Name[i] <<- NA
+      reactome_human_metadata$DB_Success[i] <<- FALSE
+    })
+  }
+  if (any(!reactome_human_metadata$DB_Success)) {
+    stop("reactome.db has no name for ", sum(!reactome_human_metadata$DB_Success),
+         " Reactome pathway IDs: ",
+         paste(reactome_human_metadata$Pathway_ID[!reactome_human_metadata$DB_Success], collapse = ", "))
+  }
+  message("Reactome: ", nrow(reactome_human_metadata), " pathway names fetched")
+
+  # reactome.db puts "Homo sapiens: " in front of every name
+  reactome_human_metadata$Pathway_Name_Clean <- gsub(
+    "^Homo sapiens:\\s*", "", reactome_human_metadata$Pathway_Name
+  )
+
+  # First theme pass on the cleaned name, stored in the cache file only. combine_metadata
+  # re-assigns every table from Pathway_Name, with the prefix, and that second pass is
+  # what the saved master table carries. The prefix matches no keyword.
+  reactome_human_metadata$Master_Theme <- sapply(
+    reactome_human_metadata$Pathway_Name_Clean,
+    assign_master_theme, return_all = FALSE
+  )
+
+  reactome_human_metadata$All_Themes <- sapply(
+    reactome_human_metadata$Pathway_Name_Clean,
+    assign_master_theme, return_all = TRUE
+  )
+
+  # Dataset tracking
+  reactome_human_metadata$Tested_In_Datasets <- sapply(reactome_human_metadata$Pathway_ID, function(id) {
+    ds <- track_pathway_in_gsea(id, "Reactome", gsea_master)
+    paste(ds, collapse = ", ")
+  })
+
+  reactome_human_metadata$N_Datasets_Tested <- sapply(reactome_human_metadata$Tested_In_Datasets, function(x) {
+    if (x == "") 0 else length(strsplit(x, ", ")[[1]])
+  })
+
+  reactome_metadata <- reactome_human_metadata
+  saveRDS(reactome_metadata, cache_file)
+  message("Reactome metadata cached: ", nrow(reactome_metadata), " pathways, ", cache_file)
+}
+```
+
+# 12. Hallmark, WikiPathways and MitoCarta metadata
+
+```{r extended_databases_metadata}
+cache_file <- cache_path("extended_metadata_raw.rds")
+
+if (file.exists(cache_file) && !FORCE_REDOWNLOAD) {
+  extended_list <- readRDS(cache_file)
+  hallmark_metadata <- extended_list$hallmark
+  wikipathways_metadata <- extended_list$wikipathways
+  mitocarta_metadata <- extended_list$mitocarta
+  check_cache_ids(hallmark_metadata$Pathway_ID, all_pathway_ids$Hallmark, "Hallmark", cache_file)
+  check_cache_ids(wikipathways_metadata$Pathway_ID, all_pathway_ids$WikiPathways, "WikiPathways", cache_file)
+  check_cache_ids(mitocarta_metadata$Pathway_ID, all_pathway_ids$MitoCarta, "MitoCarta", cache_file)
+  message("Extended metadata from cache: ", nrow(hallmark_metadata), " Hallmark, ",
+          nrow(wikipathways_metadata), " WikiPathways, ", nrow(mitocarta_metadata), " MitoCarta sets")
+} else {
+  # The MSigDB set name in the GSEA Description column is the pathway name, so these
+  # three collections need no lookup. Dataset tracking comes from the same flat table.
+
+  # Hallmark
+  hallmark_metadata <- gsea_extended_master %>%
+    dplyr::filter(Database == "Hallmark") %>%
+    dplyr::distinct(.data$ID, .data$Description) %>%
+    dplyr::rename(Pathway_ID = ID, Pathway_Name = Description) %>%
+    dplyr::mutate(
+      Database = "Hallmark",
+      Organism = "human",
+      BRITE_Level_1 = NA_character_,
+      BRITE_Level_2 = NA_character_
+    )
+  
+  # First theme pass, stored in the cache file only. combine_metadata re-assigns
+  # every table from Pathway_Name and that second pass is what the saved master
+  # table carries.
+  hallmark_metadata$Master_Theme <- sapply(hallmark_metadata$Pathway_Name, 
+                                            assign_master_theme, return_all = FALSE)
+  hallmark_metadata$All_Themes <- sapply(hallmark_metadata$Pathway_Name,
+                                          assign_master_theme, return_all = TRUE)
+  
+  # HD_Relevant flag
+  hallmark_metadata$HD_Relevant <- hallmark_metadata$Master_Theme %in% hd_relevant_themes
+  
+  # Dataset tracking
+  hallmark_dataset_counts <- gsea_extended_master %>%
+    dplyr::filter(Database == "Hallmark") %>%
+    dplyr::select(Pathway_ID = ID, Dataset = Dataset) %>%
+    dplyr::group_by(.data$Pathway_ID) %>%
+    dplyr::summarise(
+      Tested_In_Datasets = paste(unique(Dataset), collapse = ", "),
+      N_Datasets_Tested = dplyr::n_distinct(Dataset),
+      .groups = "drop"
+    )
+  
+  hallmark_metadata <- hallmark_metadata %>%
+    dplyr::left_join(hallmark_dataset_counts, by = "Pathway_ID")
+
+  # WikiPathways
+  wikipathways_metadata <- gsea_extended_master %>%
+    dplyr::filter(Database == "WikiPathways") %>%
+    dplyr::distinct(.data$ID, .data$Description) %>%
+    dplyr::rename(Pathway_ID = ID, Pathway_Name = Description) %>%
+    dplyr::mutate(
+      Database = "WikiPathways",
+      Organism = "human",
+      BRITE_Level_1 = NA_character_,
+      BRITE_Level_2 = NA_character_
+    )
+  
+  # First theme pass, stored in the cache file only. combine_metadata re-assigns
+  # every table from Pathway_Name and that second pass is what the saved master
+  # table carries.
+  wikipathways_metadata$Master_Theme <- sapply(wikipathways_metadata$Pathway_Name,
+                                                assign_master_theme, return_all = FALSE)
+  wikipathways_metadata$All_Themes <- sapply(wikipathways_metadata$Pathway_Name,
+                                              assign_master_theme, return_all = TRUE)
+  
+  # HD_Relevant flag
+  wikipathways_metadata$HD_Relevant <- wikipathways_metadata$Master_Theme %in% hd_relevant_themes
+  
+  # Dataset tracking
+  wiki_dataset_counts <- gsea_extended_master %>%
+    dplyr::filter(Database == "WikiPathways") %>%
+    dplyr::select(Pathway_ID = ID, Dataset = Dataset) %>%
+    dplyr::group_by(.data$Pathway_ID) %>%
+    dplyr::summarise(
+      Tested_In_Datasets = paste(unique(Dataset), collapse = ", "),
+      N_Datasets_Tested = dplyr::n_distinct(Dataset),
+      .groups = "drop"
+    )
+  
+  wikipathways_metadata <- wikipathways_metadata %>%
+    dplyr::left_join(wiki_dataset_counts, by = "Pathway_ID")
+
+  # MitoCarta 3.0
+  mitocarta_metadata <- gsea_extended_master %>%
+    dplyr::filter(Database == "MitoCarta") %>%
+    dplyr::distinct(.data$ID, .data$Description) %>%
+    dplyr::rename(Pathway_ID = ID, Pathway_Name = Description) %>%
+    dplyr::mutate(
+      Database = "MitoCarta",
+      Organism = "human",
+      BRITE_Level_1 = "Mitochondria",
+      BRITE_Level_2 = NA_character_
+    )
+  
+  # First theme pass, stored in the cache file only. MitoCarta sets that match no
+  # keyword fall to Mitochondrial_Energy here. combine_metadata re-assigns every table
+  # from Pathway_Name without this fallback, so the saved master table carries the
+  # plain keyword result. Every MitoCarta name contains "mitocarta", a
+  # Mitochondrial_Energy keyword, so the two agree unless a Tier 1 rule fires first.
+  mitocarta_metadata$Master_Theme <- sapply(mitocarta_metadata$Pathway_Name, function(x) {
+    theme <- assign_master_theme(x, return_all = FALSE)
+    if (theme == "Other") {
+      return("Mitochondrial_Energy")
+    }
+    return(theme)
+  })
+  
+  mitocarta_metadata$All_Themes <- sapply(mitocarta_metadata$Pathway_Name,
+                                           assign_master_theme, return_all = TRUE)
+  
+  # HD_Relevant flag
+  mitocarta_metadata$HD_Relevant <- mitocarta_metadata$Master_Theme %in% hd_relevant_themes
+  
+  # Dataset tracking
+  mito_dataset_counts <- gsea_extended_master %>%
+    dplyr::filter(Database == "MitoCarta") %>%
+    dplyr::select(Pathway_ID = ID, Dataset = Dataset) %>%
+    dplyr::group_by(.data$Pathway_ID) %>%
+    dplyr::summarise(
+      Tested_In_Datasets = paste(unique(Dataset), collapse = ", "),
+      N_Datasets_Tested = dplyr::n_distinct(Dataset),
+      .groups = "drop"
+    )
+  
+  mitocarta_metadata <- mitocarta_metadata %>%
+    dplyr::left_join(mito_dataset_counts, by = "Pathway_ID")
+
+  extended_list <- list(
+    hallmark = hallmark_metadata,
+    wikipathways = wikipathways_metadata,
+    mitocarta = mitocarta_metadata
+  )
+  saveRDS(extended_list, cache_file)
+  message("Extended metadata built and cached: ", nrow(hallmark_metadata), " Hallmark, ",
+          nrow(wikipathways_metadata), " WikiPathways, ", nrow(mitocarta_metadata),
+          " MitoCarta sets, ", cache_file)
+}
+```
+
+# 13. Combine and assign the final themes
+
+```{r combine_metadata}
+# Every table gets its final Master_Theme, All_Themes and HD_Relevant here, from
+# Pathway_Name alone with the keyword table, the function and the overrides above.
+# For GO terms that is the term name without the definition, for Reactome the name
+# with its "Homo sapiens: " prefix. The first pass stored in the cache files is
+# overwritten, so a keyword change takes effect without a new download.
+objects_to_update <- list(
+  "kegg_pig_metadata" = kegg_pig_metadata,
+  "kegg_human_metadata" = kegg_human_metadata,
+  "go_bp_pig_metadata" = go_bp_pig_metadata,
+  "go_bp_human_metadata" = go_bp_human_metadata,
+  "go_cc_pig_metadata" = go_cc_pig_metadata,
+  "go_cc_human_metadata" = go_cc_human_metadata,
+  "reactome_human_metadata" = reactome_human_metadata,
+  "hallmark_metadata" = hallmark_metadata,
+  "wikipathways_metadata" = wikipathways_metadata,
+  "mitocarta_metadata" = mitocarta_metadata
+)
+
+for (obj_name in names(objects_to_update)) {
+  df <- objects_to_update[[obj_name]]
+
+  old_other <- sum(df$Master_Theme == "Other")
+
+  df$Master_Theme <- sapply(df$Pathway_Name, assign_master_theme, return_all = FALSE)
+  df$All_Themes <- sapply(df$Pathway_Name, assign_master_theme, return_all = TRUE)
+  df$HD_Relevant <- df$Master_Theme %in% hd_relevant_themes
+
+  new_other <- sum(df$Master_Theme == "Other")
+
+  # Write back into the environment this chunk runs in. environment() is that
+  # environment both when the file is knitted and when the chunk is run at the
+  # console. parent.frame() is not when knitted, so the re-assigned tables would
+  # be lost and the first-pass themes from the cache files would be saved.
+  assign(obj_name, df, envir = environment())
+
+  message(sprintf("  %-30s %4d pathways, Other: %d -> %d",
+                  obj_name, nrow(df), old_other, new_other))
+}
+
+# One column layout for every table
+# KEGG
+kegg_pig_std <- kegg_pig_metadata %>%
+  mutate(HD_Relevant = Master_Theme %in% hd_relevant_themes) %>%
+  dplyr::select(Pathway_ID, Pathway_Name, Database, Organism,
+                BRITE_Level_1, BRITE_Level_2,
+                Master_Theme, HD_Relevant, All_Themes,
+                Tested_In_Datasets, N_Datasets_Tested)
+
+kegg_human_std <- kegg_human_metadata %>%
+  mutate(HD_Relevant = Master_Theme %in% hd_relevant_themes) %>%
+  dplyr::select(Pathway_ID, Pathway_Name, Database, Organism,
+                BRITE_Level_1, BRITE_Level_2,
+                Master_Theme, HD_Relevant, All_Themes,
+                Tested_In_Datasets, N_Datasets_Tested)
+
+# GO BP
+go_bp_pig_std <- go_bp_pig_metadata %>%
+  mutate(BRITE_Level_1 = NA, BRITE_Level_2 = NA,
+         HD_Relevant = Master_Theme %in% hd_relevant_themes) %>%
+  dplyr::select(Pathway_ID, Pathway_Name, Database, Organism,
+                BRITE_Level_1, BRITE_Level_2,
+                Master_Theme, HD_Relevant, All_Themes,
+                Tested_In_Datasets, N_Datasets_Tested)
+
+go_bp_human_std <- go_bp_human_metadata %>%
+  mutate(BRITE_Level_1 = NA, BRITE_Level_2 = NA,
+         HD_Relevant = Master_Theme %in% hd_relevant_themes) %>%
+  dplyr::select(Pathway_ID, Pathway_Name, Database, Organism,
+                BRITE_Level_1, BRITE_Level_2,
+                Master_Theme, HD_Relevant, All_Themes,
+                Tested_In_Datasets, N_Datasets_Tested)
+
+# GO CC
+go_cc_pig_std <- go_cc_pig_metadata %>%
+  mutate(BRITE_Level_1 = NA, BRITE_Level_2 = NA,
+         HD_Relevant = Master_Theme %in% hd_relevant_themes) %>%
+  dplyr::select(Pathway_ID, Pathway_Name, Database, Organism,
+                BRITE_Level_1, BRITE_Level_2,
+                Master_Theme, HD_Relevant, All_Themes,
+                Tested_In_Datasets, N_Datasets_Tested)
+
+go_cc_human_std <- go_cc_human_metadata %>%
+  mutate(BRITE_Level_1 = NA, BRITE_Level_2 = NA,
+         HD_Relevant = Master_Theme %in% hd_relevant_themes) %>%
+  dplyr::select(Pathway_ID, Pathway_Name, Database, Organism,
+                BRITE_Level_1, BRITE_Level_2,
+                Master_Theme, HD_Relevant, All_Themes,
+                Tested_In_Datasets, N_Datasets_Tested)
+
+# Reactome
+reactome_std <- reactome_human_metadata %>%
+  mutate(BRITE_Level_1 = NA, BRITE_Level_2 = NA,
+         Pathway_Name = Pathway_Name_Clean,
+         HD_Relevant = Master_Theme %in% hd_relevant_themes) %>%
+  dplyr::select(Pathway_ID, Pathway_Name, Database, Organism,
+                BRITE_Level_1, BRITE_Level_2,
+                Master_Theme, HD_Relevant, All_Themes,
+                Tested_In_Datasets, N_Datasets_Tested)
+
+# Hallmark
+hallmark_std <- hallmark_metadata %>%
+  mutate(BRITE_Level_1 = NA, BRITE_Level_2 = NA) %>%
+  dplyr::select(Pathway_ID, Pathway_Name, Database, Organism,
+                BRITE_Level_1, BRITE_Level_2,
+                Master_Theme, HD_Relevant, All_Themes,
+                Tested_In_Datasets, N_Datasets_Tested)
+
+# WikiPathways
+wikipathways_std <- wikipathways_metadata %>%
+  mutate(BRITE_Level_1 = NA, BRITE_Level_2 = NA) %>%
+  dplyr::select(Pathway_ID, Pathway_Name, Database, Organism,
+                BRITE_Level_1, BRITE_Level_2,
+                Master_Theme, HD_Relevant, All_Themes,
+                Tested_In_Datasets, N_Datasets_Tested)
+
+# MitoCarta
+mitocarta_std <- mitocarta_metadata %>%
+  dplyr::select(Pathway_ID, Pathway_Name, Database, Organism,
+                BRITE_Level_1, BRITE_Level_2,
+                Master_Theme, HD_Relevant, All_Themes,
+                Tested_In_Datasets, N_Datasets_Tested)
+
+# The master table
+master_metadata <- bind_rows(
+  kegg_pig_std,
+  kegg_human_std,
+  go_bp_pig_std,
+  go_bp_human_std,
+  go_cc_pig_std,
+  go_cc_human_std,
+  reactome_std,
+  hallmark_std,
+  wikipathways_std,
+  mitocarta_std
+)
+
+message("Master metadata: ", nrow(master_metadata), " pathways, ",
+        sum(master_metadata$HD_Relevant), " in HD relevant themes, ",
+        sum(master_metadata$Master_Theme == "Other"), " unclassified")
+print(table(master_metadata$Master_Theme, master_metadata$Database))
+```
+
+# 14. Save outputs
+
+```{r save_outputs}
+# The master table. Its name is fixed by its seven readers (PATHWAY_META_RDS in config.R).
+saveRDS(master_metadata, PATHWAY_META_RDS)
+message("Wrote ", PATHWAY_META_RDS)
+
+# Per database tables, with the Description and Pathway_Name_Clean columns the master
+# table drops
+side_files <- c(
+  kegg     = file.path(output_dir, paste0("kegg_metadata_", script_name, ".rds")),
+  go_bp    = file.path(output_dir, paste0("go_bp_metadata_", script_name, ".rds")),
+  go_cc    = file.path(output_dir, paste0("go_cc_metadata_", script_name, ".rds")),
+  reactome = file.path(output_dir, paste0("reactome_metadata_", script_name, ".rds")),
+  keywords = file.path(output_dir, paste0("master_theme_keywords_", script_name, ".rds")),
+  xlsx     = file.path(output_dir, paste0("Pathway_Metadata_Unified_", script_name, ".xlsx"))
+)
+
+saveRDS(list(pig = kegg_pig_metadata, human = kegg_human_metadata), side_files[["kegg"]])
+saveRDS(list(pig = go_bp_pig_metadata, human = go_bp_human_metadata), side_files[["go_bp"]])
+saveRDS(list(pig = go_cc_pig_metadata, human = go_cc_human_metadata), side_files[["go_cc"]])
+saveRDS(reactome_human_metadata, side_files[["reactome"]])
+
+# The keyword table, the record of how Master_Theme was decided
+saveRDS(master_theme_keywords, side_files[["keywords"]])
+
+# One workbook. The same tables, the full keyword reference, a theme by database
+# count, the unclassified pathways and the pathways that match more than one theme.
+keyword_ref <- data.frame(
+  Theme = character(),
+  HD_Relevant = logical(),
+  N_Keywords = integer(),
+  Keywords_All = character(),
+  stringsAsFactors = FALSE
+)
+
+for (theme_name in names(master_theme_keywords)) {
+  kws <- master_theme_keywords[[theme_name]]
+  keyword_ref <- rbind(keyword_ref, data.frame(
+    Theme = theme_name,
+    HD_Relevant = theme_name %in% hd_relevant_themes,
+    N_Keywords = length(kws),
+    Keywords_All = paste(kws, collapse = "; "),
+    stringsAsFactors = FALSE
+  ))
+}
+
+keyword_ref <- keyword_ref %>% dplyr::arrange(desc(HD_Relevant), Theme)
+
+theme_by_db <- master_metadata %>%
+  dplyr::count(Master_Theme, Database, name = "N") %>%
+  tidyr::pivot_wider(names_from = Database, values_from = N, values_fill = 0) %>%
+  dplyr::mutate(
+    Total = rowSums(dplyr::across(where(is.numeric))),
+    HD_Relevant = Master_Theme %in% hd_relevant_themes
+  ) %>%
+  dplyr::arrange(desc(HD_Relevant), desc(Total))
+
+other_pathways <- master_metadata %>%
+  dplyr::filter(Master_Theme == "Other") %>%
+  dplyr::select(Pathway_ID, Pathway_Name, Database, Organism) %>%
+  dplyr::arrange(Database, Pathway_Name)
+
+multi_match_export <- master_metadata %>%
+  dplyr::filter(grepl(";", All_Themes)) %>%
+  dplyr::mutate(
+    N_Themes = sapply(strsplit(All_Themes, "; "), length)
+  ) %>%
+  dplyr::select(Pathway_ID, Pathway_Name, Database, Organism,
+                Master_Theme, All_Themes, N_Themes) %>%
+  dplyr::arrange(desc(N_Themes), Pathway_Name)
+
+write_xlsx(
+  list(
+    "Master_Metadata" = master_metadata,
+    "KEGG_Pig" = kegg_pig_metadata,
+    "KEGG_Human" = kegg_human_metadata,
+    "GO_BP_Pig" = go_bp_pig_metadata,
+    "GO_BP_Human" = go_bp_human_metadata,
+    "GO_CC_Pig" = go_cc_pig_metadata,
+    "GO_CC_Human" = go_cc_human_metadata,
+    "Reactome" = reactome_human_metadata,
+    "Theme_Summary" = theme_by_db,
+    "Other_For_Review" = other_pathways,
+    "Keyword_Reference" = keyword_ref,
+    "Multi_Match" = multi_match_export
+  ),
+  path = side_files[["xlsx"]]
+)
+for (f in side_files) message("Wrote ", f)
+```

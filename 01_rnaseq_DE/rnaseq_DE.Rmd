@@ -1,0 +1,860 @@
+---
+title: "rnaseq_DE"
+output: html_document
+---
+
+Stage 1 of the TgHD pipeline. Reads the raw gene count matrix, parses genotype and age
+from the sample names, filters low-count genes, annotates the filtered genes through
+Ensembl biomaRt with a hand-curated supplement, fits six DESeq2 models and saves the six
+annotated result tables together with the annotation, metadata, DESeq2 and count
+objects that every later script reads from saved_objects/.
+
+The quality-control plots, volcano plots, overlap sets and over-representation analysis
+that this script once held live in exploratory/rnaseq_DE_exploratory.Rmd. Nothing in the
+manuscript reads them. The manuscript PCA and volcano panels are drawn by the fig1 script
+from the objects saved here, and the manuscript enrichment is GSEA in later stages.
+
+# 1. Setup
+
+```{r setup, warning = TRUE, message = TRUE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE, fig.width = 10, fig.height = 8)
+
+## Shared configuration. Finds the project root and defines every folder.
+.config <- c("config.R", "../config.R", "../../config.R", "scripts_public/config.R")
+.config <- .config[file.exists(.config)][1]
+if (is.na(.config)) stop("config.R not found. Run from the project root or from scripts_public/.")
+source(.config)
+
+library(DESeq2)
+library(biomaRt)
+library(dplyr)
+library(stringr)
+
+# Output folders. saved_objects/ holds every object the later scripts read, results/
+# holds the session information.
+dir.create(SAVED_OBJECTS, showWarnings = FALSE)
+dir.create(file.path(BASE_DIR, "results"), showWarnings = FALSE)
+
+# Ensembl release for every biomaRt query. The annotation behind the manuscript was
+# built against release 116 (June 2026), and the curation table in section 3.3 refers to
+# its gene IDs. biomaRt resolves the number to that release's archive host. NA would
+# query the current release, and the gene symbols would then drift with the day the
+# script runs.
+ENSEMBL_RELEASE <- 116
+
+# One connection for every biomaRt query. Without a release it connects to the given
+# mirror, the way the saved objects were made. With a release it connects to that
+# release's archive, where mirrors do not apply.
+connect_ensembl <- function(dataset, host) {
+  if (is.na(ENSEMBL_RELEASE)) {
+    useMart("ensembl", dataset = dataset, host = host)
+  } else {
+    useEnsembl(biomart = "genes", dataset = dataset, version = ENSEMBL_RELEASE)
+  }
+}
+```
+
+# 2. Counts and sample metadata
+
+```{r load_counts_and_metadata}
+# Raw gene counts from featureCounts (-s 0, unstranded) against the Ensembl release 109
+# Sscrofa11.1 annotation. The same matrix is the processed-data file deposited with the
+# raw reads. No script in the pipeline produces it.
+count_data <- read_required(file.path(BASE_DIR, "count_matrix_for_R_fixed.csv"),
+                            producer = "featureCounts (deposited with the data, see README)",
+                            reader = read.csv, row.names = 1, check.names = FALSE)
+
+metadata <- data.frame(
+  sample_id = colnames(count_data),
+  stringsAsFactors = FALSE
+)
+
+# Genotype, age group and replicate are parsed from the sample names.
+metadata$age_group <- ifelse(grepl("X4yo", metadata$sample_id), "4yo", "8yo")
+metadata$genotype <- ifelse(grepl("_tg_", metadata$sample_id), "tg", "wt")
+metadata$age_years <- as.numeric(gsub("X(\\d+)yo.*", "\\1", metadata$sample_id))
+metadata$replicate <- as.numeric(gsub(".*_(\\d+)$", "\\1", metadata$sample_id))
+
+rownames(metadata) <- metadata$sample_id
+metadata$genotype <- factor(metadata$genotype, levels = c("wt", "tg"))
+metadata$age_group <- factor(metadata$age_group, levels = c("4yo", "8yo"))
+metadata$age_years <- factor(metadata$age_years)
+
+# The parsing has silent defaults (anything without X4yo is 8yo, anything without _tg_
+# is wt), so the design is checked against the expected three animals per group.
+print(table(metadata$genotype, metadata$age_group))
+stopifnot(all(table(metadata$genotype, metadata$age_group) == 3))
+
+lib_sizes <- colSums(count_data) / 1e6
+metadata$library_size_millions <- lib_sizes
+metadata$detected_genes <- colSums(count_data > 0)
+
+# Filter low-count genes (>=10 reads in >=3 samples)
+keep <- rowSums(count_data >= 10) >= 3
+count_data_filtered <- count_data[keep, ]
+
+message("Count matrix: ", nrow(count_data), " genes x ", ncol(count_data), " samples. ",
+        "Library sizes ", round(min(lib_sizes), 1), " to ", round(max(lib_sizes), 1),
+        " million reads. Genes kept after the filter: ", nrow(count_data_filtered),
+        " of ", nrow(count_data), ".")
+```
+
+# 3. Gene annotation
+
+## 3.1 Ensembl biomaRt, four tiers
+
+```{r annotate_biomart}
+# Every tier fills two symbol columns. gene_symbol is the clean symbol that every
+# downstream script uses. gene_symbol_with_suffix carries the same symbol with a
+# provenance suffix (_hgnc, _desc, _hsa, _orth1to1, _orth1toM, _orthMtoM, _manual) for
+# Table S12. annotation_source names the tier in words. The tiers, in order of
+# priority, are the native pig symbol, the HGNC symbol, a symbol parsed from the start of
+# the Ensembl description, a human gene with the same description, and the BioMart
+# ortholog.
+
+# ---- Step 1. Primary biomaRt annotation ----
+
+get_enhanced_gene_annotations <- function(gene_ids, max_retries = 3) {
+  mirrors <- c("https://useast.ensembl.org", "https://asia.ensembl.org")
+
+  for (mirror in mirrors) {
+    for (attempt in 1:max_retries) {
+      tryCatch({
+        ensembl <- connect_ensembl("sscrofa_gene_ensembl", host = mirror)
+
+        chunk_size <- 3000
+        id_chunks <- split(gene_ids, ceiling(seq_along(gene_ids) / chunk_size))
+        all_results <- list()
+
+        for (i in seq_along(id_chunks)) {
+          batch_annons <- getBM(
+            attributes = c("ensembl_gene_id", "external_gene_name", "external_synonym",
+                          "description", "gene_biotype", "chromosome_name", "hgnc_symbol"),
+            filters = "ensembl_gene_id",
+            values = id_chunks[[i]],
+            mart = ensembl
+          )
+
+          batch_annons <- batch_annons %>% mutate(across(everything(), as.character))
+          all_results[[i]] <- batch_annons
+        }
+
+        annotations <- bind_rows(all_results)
+
+        annotations_final <- annotations %>%
+          group_by(ensembl_gene_id) %>%
+          summarise(
+            external_gene_name = dplyr::first(c(na.omit(external_gene_name[external_gene_name != ""]), NA)),
+            hgnc_symbol = dplyr::first(c(na.omit(hgnc_symbol[hgnc_symbol != ""]), NA)),
+            external_synonym = {
+              syns <- unique(na.omit(external_synonym[external_synonym != ""]))
+              if(length(syns) == 0) NA_character_ else paste(syns, collapse = "; ")
+            },
+            description = dplyr::first(c(na.omit(description), NA)),
+            gene_biotype = dplyr::first(c(na.omit(gene_biotype), NA)),
+            chromosome_name = dplyr::first(c(na.omit(chromosome_name), NA)),
+            .groups = "drop"
+          ) %>%
+          mutate(
+            description_gene = str_extract(description, "^[A-Z0-9]+(?=\\s|:|$)"),
+
+            gene_symbol_with_suffix = case_when(
+              !is.na(external_gene_name) & external_gene_name != "" ~ external_gene_name,
+              !is.na(hgnc_symbol) & hgnc_symbol != "" ~ paste0(hgnc_symbol, "_hgnc"),
+              !is.na(description_gene) & nchar(description_gene) >= 2 ~ paste0(description_gene, "_desc"),
+              TRUE ~ "NA_symbol"
+            ),
+
+            # Clean version for downstream use
+            gene_symbol = case_when(
+              !is.na(external_gene_name) & external_gene_name != "" ~ external_gene_name,
+              !is.na(hgnc_symbol) & hgnc_symbol != "" ~ hgnc_symbol,
+              !is.na(description_gene) & nchar(description_gene) >= 2 ~ description_gene,
+              TRUE ~ "NA_symbol"
+            ),
+
+            # Track annotation source
+            annotation_source = case_when(
+              !is.na(external_gene_name) & external_gene_name != "" ~ "Native pig",
+              !is.na(hgnc_symbol) & hgnc_symbol != "" ~ "HGNC",
+              !is.na(description_gene) & nchar(description_gene) >= 2 ~ "From description",
+              TRUE ~ "Unannotated"
+            ),
+
+            description = gsub(" \\[.*\\]", "", description)
+          ) %>%
+          dplyr::select(-description_gene)
+
+        message(sprintf("biomaRt step 1: %d genes retrieved, %d with a symbol (%.1f%%)",
+                        nrow(annotations_final),
+                        sum(annotations_final$gene_symbol != "NA_symbol"),
+                        100 * mean(annotations_final$gene_symbol != "NA_symbol")))
+
+        return(as.data.frame(annotations_final))
+
+      }, error = function(e) {
+        # One failed attempt is reported and the next mirror or attempt follows. When
+        # every attempt fails the function returns NULL and the caller stops.
+        message(sprintf("biomaRt step 1 failed on %s, attempt %d of %d: %s",
+                        mirror, attempt, max_retries, e$message))
+      })
+    }
+  }
+
+  return(NULL)
+}
+
+gene_annotations <- get_enhanced_gene_annotations(rownames(count_data_filtered))
+
+if (is.null(gene_annotations)) {
+  stop("Primary annotation failed.")
+}
+
+# ---- Step 2. Human gene with the same description ----
+# A low-confidence tier. The lower-cased Ensembl description of an unannotated pig gene
+# is matched exactly against the descriptions of all human genes. Table S12 reports it as
+# "Human ortholog (desc)".
+
+supplement_with_human_orthologs <- function(pig_annotations) {
+  needs_supplement <- pig_annotations %>%
+    dplyr::filter(gene_symbol == "NA_symbol", !is.na(description), description != "")
+
+  message("biomaRt step 2: ", nrow(needs_supplement), " genes without a symbol have a description")
+
+  if (nrow(needs_supplement) == 0) return(pig_annotations)
+
+  human_mart <- connect_ensembl("hsapiens_gene_ensembl", host = "https://useast.ensembl.org")
+
+  human_annotations <- getBM(
+    attributes = c("ensembl_gene_id", "external_gene_name", "description"),
+    mart = human_mart
+  ) %>%
+    dplyr::filter(!is.na(external_gene_name), external_gene_name != "") %>%
+    dplyr::mutate(description_clean = tolower(gsub(" \\[.*\\]", "", description))) %>%
+    dplyr::distinct(description_clean, .keep_all = TRUE)
+
+  needs_supplement <- needs_supplement %>%
+    dplyr::mutate(description_clean = tolower(gsub(" \\[.*\\]", "", description)))
+
+  matches <- needs_supplement %>%
+    dplyr::left_join(
+      human_annotations %>% dplyr::select(description_clean, human_symbol = external_gene_name),
+      by = "description_clean"
+    )
+
+  n_matched <- sum(!is.na(matches$human_symbol))
+  message(sprintf("biomaRt step 2: %d genes matched by description (%.1f%%)",
+                  n_matched, 100 * n_matched / nrow(needs_supplement)))
+
+  pig_annotations <- pig_annotations %>%
+    dplyr::left_join(
+      matches %>% dplyr::select(ensembl_gene_id, human_symbol),
+      by = "ensembl_gene_id"
+    ) %>%
+    dplyr::mutate(
+      gene_symbol_with_suffix = dplyr::case_when(
+        gene_symbol_with_suffix != "NA_symbol" ~ gene_symbol_with_suffix,
+        !is.na(human_symbol) ~ paste0(human_symbol, "_hsa"),
+        TRUE ~ "NA_symbol"
+      ),
+      gene_symbol = dplyr::case_when(
+        gene_symbol != "NA_symbol" ~ gene_symbol,
+        !is.na(human_symbol) ~ human_symbol,  # Clean version
+        TRUE ~ "NA_symbol"
+      ),
+      annotation_source = dplyr::case_when(
+        annotation_source != "Unannotated" ~ annotation_source,
+        !is.na(human_symbol) ~ "Human ortholog (desc)",
+        TRUE ~ "Unannotated"
+      )
+    ) %>%
+    dplyr::select(-human_symbol)
+
+  return(pig_annotations)
+}
+
+gene_annotations <- supplement_with_human_orthologs(gene_annotations)
+
+# ---- Step 3. Revert description matches on non-coding genes ----
+# A lncRNA or pseudogene whose description matches a human protein-coding gene has
+# acquired that gene's symbol by name only. Those matches are reverted to NA_symbol.
+# Note that gene_symbol is reverted by symbol, not by Ensembl ID. Section 3.4 checks
+# what that does to the other genes carrying the same symbol.
+
+problematic <- gene_annotations %>%
+  filter(grepl("_hsa$", gene_symbol_with_suffix),
+         gene_biotype %in% c("lncRNA", "pseudogene", "processed_pseudogene"))
+
+if (nrow(problematic) > 0) {
+  message("biomaRt step 3: reverting ", nrow(problematic), " non-protein-coding description matches to NA_symbol")
+
+  gene_annotations <- gene_annotations %>%
+    mutate(
+      gene_symbol_with_suffix = ifelse(
+        grepl("_hsa$", gene_symbol_with_suffix) &
+          gene_biotype %in% c("lncRNA", "pseudogene", "processed_pseudogene"),
+        "NA_symbol",
+        gene_symbol_with_suffix
+      ),
+      gene_symbol = ifelse(
+        gene_symbol %in% problematic$gene_symbol,
+        "NA_symbol",
+        gene_symbol
+      ),
+      annotation_source = ifelse(
+        gene_symbol == "NA_symbol" & annotation_source == "Human ortholog (desc)",
+        "Unannotated",
+        annotation_source
+      )
+    )
+}
+
+# ---- Step 4. BioMart orthology ----
+# For the genes still without a symbol, the human ortholog from the Ensembl Compara
+# table. When a pig gene has several human orthologs the one kept is chosen by
+# orthology type (one-to-one over one-to-many over many-to-many) and then by percent
+# sequence identity.
+
+get_biomart_orthologs <- function(pig_gene_ids, chunk_size = 1000) {
+  ensembl <- connect_ensembl("sscrofa_gene_ensembl", host = "https://useast.ensembl.org")
+
+  id_chunks <- split(pig_gene_ids, ceiling(seq_along(pig_gene_ids) / chunk_size))
+  all_orthologs <- list()
+
+  for (i in seq_along(id_chunks)) {
+    chunk_orthologs <- getBM(
+      attributes = c("ensembl_gene_id", "hsapiens_homolog_ensembl_gene",
+                    "hsapiens_homolog_associated_gene_name",
+                    "hsapiens_homolog_orthology_type",
+                    "hsapiens_homolog_perc_id"),
+      filters = "ensembl_gene_id",
+      values = id_chunks[[i]],
+      mart = ensembl
+    )
+
+    all_orthologs[[i]] <- chunk_orthologs
+    Sys.sleep(0.5)
+  }
+
+  orthologs_combined <- dplyr::bind_rows(all_orthologs)
+
+  valid_orthologs <- orthologs_combined %>%
+    dplyr::filter(!is.na(hsapiens_homolog_associated_gene_name),
+                  hsapiens_homolog_associated_gene_name != "")
+
+  if (nrow(valid_orthologs) == 0) {
+    stop("biomaRt step 4 returned no human ortholog for ", length(pig_gene_ids),
+         " genes. The query or the connection failed.")
+  }
+
+  message(sprintf("biomaRt step 4: %d ortholog rows for %d genes (%.1f%%)",
+                  nrow(valid_orthologs), length(pig_gene_ids),
+                  100 * nrow(valid_orthologs) / length(pig_gene_ids)))
+
+  return(valid_orthologs)
+}
+
+na_genes <- gene_annotations %>%
+  dplyr::filter(gene_symbol == "NA_symbol") %>%
+  dplyr::pull(ensembl_gene_id)
+
+message("Genes still NA_symbol before step 4: ", length(na_genes))
+
+if (length(na_genes) > 0) {
+  all_orthologs <- get_biomart_orthologs(na_genes)
+
+  ortholog_priority <- all_orthologs %>%
+    dplyr::mutate(
+      identity_numeric = as.numeric(hsapiens_homolog_perc_id),
+      type_priority = dplyr::case_when(
+        hsapiens_homolog_orthology_type == "ortholog_one2one" ~ 3,
+        hsapiens_homolog_orthology_type == "ortholog_one2many" ~ 2,
+        hsapiens_homolog_orthology_type == "ortholog_many2many" ~ 1,
+        TRUE ~ 0
+      )
+    ) %>%
+    dplyr::arrange(ensembl_gene_id, desc(type_priority), desc(identity_numeric)) %>%
+    dplyr::group_by(ensembl_gene_id) %>%
+    dplyr::slice(1) %>%
+    dplyr::ungroup()
+
+  ortholog_lookup <- ortholog_priority %>%
+    dplyr::select(ensembl_gene_id,
+                  biomart_human = hsapiens_homolog_associated_gene_name,
+                  orthology_type = hsapiens_homolog_orthology_type)
+
+  gene_annotations <- gene_annotations %>%
+    dplyr::distinct(ensembl_gene_id, .keep_all = TRUE)
+
+  gene_annotations <- gene_annotations %>%
+    dplyr::left_join(ortholog_lookup, by = "ensembl_gene_id") %>%
+    dplyr::mutate(
+      # Version with suffix
+      gene_symbol_with_suffix = dplyr::case_when(
+        gene_symbol_with_suffix != "NA_symbol" ~ gene_symbol_with_suffix,
+        !is.na(biomart_human) & orthology_type == "ortholog_one2one" ~
+          paste0(biomart_human, "_orth1to1"),
+        !is.na(biomart_human) & orthology_type == "ortholog_one2many" ~
+          paste0(biomart_human, "_orth1toM"),
+        !is.na(biomart_human) & orthology_type == "ortholog_many2many" ~
+          paste0(biomart_human, "_orthMtoM"),
+        !is.na(biomart_human) ~ paste0(biomart_human, "_orth"),
+        TRUE ~ "NA_symbol"
+      ),
+      # Clean version
+      gene_symbol = dplyr::case_when(
+        gene_symbol != "NA_symbol" ~ gene_symbol,
+        !is.na(biomart_human) ~ biomart_human,  # No suffix
+        TRUE ~ "NA_symbol"
+      ),
+      # Update annotation source
+      annotation_source = dplyr::case_when(
+        annotation_source != "Unannotated" ~ annotation_source,
+        !is.na(biomart_human) & orthology_type == "ortholog_one2one" ~ "BioMart 1:1",
+        !is.na(biomart_human) & orthology_type == "ortholog_one2many" ~ "BioMart 1:many",
+        !is.na(biomart_human) & orthology_type == "ortholog_many2many" ~ "BioMart many:many",
+        !is.na(biomart_human) ~ "BioMart ortholog",
+        TRUE ~ "Unannotated"
+      )
+    ) %>%
+    dplyr::select(-biomart_human, -orthology_type)
+}
+
+message("Genes still NA_symbol after biomaRt: ", sum(gene_annotations$gene_symbol == "NA_symbol"),
+        " of ", nrow(gene_annotations))
+```
+
+## 3.2 Candidates for manual curation
+
+```{r curation_candidates}
+# Genes that biomaRt left without a symbol but with a description. These 61 genes were
+# reviewed once with the help of a language model and the symbols were then curated by
+# hand. The result is the table in section 3.3, which is the authority. The review order
+# (batches 1 to 6 in that table) ranked the genes by significance and then by baseMean
+# in the 8-year TgHD versus WT contrast of an earlier run of this script. The order
+# affected only the review, not the symbols. This chunk records how the candidates were
+# selected and writes them for reference.
+genes_to_annotate <- gene_annotations %>%
+  dplyr::filter(gene_symbol == "NA_symbol", !is.na(description), description != "") %>%
+  dplyr::mutate(suggested_symbol = str_extract(description, "^[A-Z][A-Z0-9]{1,9}(?=\\s|$|;|,|\\(|-)")) %>%
+  dplyr::select(ensembl_gene_id, description, gene_biotype, suggested_symbol)
+
+write.csv(genes_to_annotate, file.path(BASE_DIR, "genes_for_annotation.csv"), row.names = FALSE)
+message(nrow(genes_to_annotate), " genes with a description but no symbol written to genes_for_annotation.csv")
+```
+
+## 3.3 Manual curation
+
+```{r manual_curation}
+# Hand-curated symbols for the 61 candidates, with a confidence grade per gene. The
+# three genes whose symbol is NA_symbol could not be resolved. The batches are the
+# review order described in section 3.2. The Ensembl IDs are tied to the release that
+# was queried when the table was built, so a missing ID stops the run below.
+
+manual_annotations <- data.frame(
+  ensembl_gene_id = c(
+    # Batch 1: significant in the 8-year contrast (11 genes)
+    "ENSSSCG00000010203", "ENSSSCG00000015565", "ENSSSCG00000005518",
+    "ENSSSCG00000012535", "ENSSSCG00000008702", "ENSSSCG00000012627",
+    "ENSSSCG00000014132", "ENSSSCG00000007665", "ENSSSCG00000027997",
+    "ENSSSCG00000028627", "ENSSSCG00000029441",
+
+    # Batch 2: high expression (10 genes)
+    "ENSSSCG00000015988", "ENSSSCG00000009746", "ENSSSCG00000001341",
+    "ENSSSCG00000039972", "ENSSSCG00000032549", "ENSSSCG00000062469",
+    "ENSSSCG00000060989", "ENSSSCG00000032110", "ENSSSCG00000000367",
+    "ENSSSCG00000034743",
+
+    # Batch 3: medium-high expression (10 genes)
+    "ENSSSCG00000001057", "ENSSSCG00000030358", "ENSSSCG00000057781",
+    "ENSSSCG00000042640", "ENSSSCG00000014314", "ENSSSCG00000008383",
+    "ENSSSCG00000048769", "ENSSSCG00000042638", "ENSSSCG00000028203",
+    "ENSSSCG00000033883",
+
+    # Batch 4: medium expression (10 genes)
+    "ENSSSCG00000041410", "ENSSSCG00000009667", "ENSSSCG00000038141",
+    "ENSSSCG00000035649", "ENSSSCG00000005922", "ENSSSCG00000024161",
+    "ENSSSCG00000053455", "ENSSSCG00000016026", "ENSSSCG00000036029",
+    "ENSSSCG00000032456",
+
+    # Batch 5: low-medium expression (10 genes)
+    "ENSSSCG00000005479", "ENSSSCG00000006685", "ENSSSCG00000007262",
+    "ENSSSCG00000055960", "ENSSSCG00000011967", "ENSSSCG00000016898",
+    "ENSSSCG00000021767", "ENSSSCG00000049544", "ENSSSCG00000016093",
+    "ENSSSCG00000012272",
+
+    # Batch 6: low expression (10 genes)
+    "ENSSSCG00000021815", "ENSSSCG00000011147", "ENSSSCG00000001232",
+    "ENSSSCG00000027249", "ENSSSCG00000000636", "ENSSSCG00000004911",
+    "ENSSSCG00000040594", "ENSSSCG00000038606", "ENSSSCG00000009497",
+    "ENSSSCG00000016731"
+  ),
+
+  manual_symbol = c(
+    # Batch 1
+    "HNRNPF", "C1orf21", "GGTA1", "GLRA4", "DOK7", "AKAP17B",
+    "ATP6AP1L", "IRS3", "NME5", "CYP2G2", "MYH2",
+
+    # Batch 2
+    "HNRNPA3", "RAN", "SLA-1-11", "CUTA", "GNA12", "SLA-1a",
+    "SLA-1b", "BRF2", "TMEM198B", "CETN4",
+
+    # Batch 3
+    "MCUR1", "SARM1", "FER1L4", "KMT2D", "FBXL21", "AHSA2",
+    "NA_symbol", "NA_symbol", "ICA", "TMLHE",
+
+    # Batch 4
+    "NA_symbol", "GULO", "TICAM2", "CALCB", "SMPD5", "SLA-4",
+    "PEX13", "ZC3H15", "SLC26A10", "ABCB1",
+
+    # Batch 5
+    "C9orf43", "GNRHR2", "LPLUNC5", "ABCA10", "TMEM30C", "CSPG4B",
+    "TDH", "PTPRV", "AOX2", "ZNF157",
+
+    # Batch 6
+    "IL15RA", "AKR1C1", "TRIM26", "SLC25A2", "KLRA1", "OATL",
+    "C3orf20", "CUPIN1", "ABCC4", "WAP"
+  ),
+
+  confidence = c(
+    # Batch 1
+    "High", "High", "High", "High", "High", "High",
+    "High", "High", "High", "High", "High",
+
+    # Batch 2
+    "High", "High", "Medium", "High", "High", "Medium",
+    "Medium", "High", "High", "High",
+
+    # Batch 3
+    "High", "High", "Medium", "High", "High", "High",
+    "None", "None", "Medium-High", "High",
+
+    # Batch 4
+    "None", "High", "High", "High", "High", "Medium",
+    "High", "High", "High", "High",
+
+    # Batch 5
+    "Medium", "High", "Medium", "High", "High", "Medium",
+    "High", "High", "High", "High",
+
+    # Batch 6
+    "High", "High", "Medium", "High", "High", "Medium",
+    "Medium", "Medium", "Medium", "High"
+  ),
+
+  stringsAsFactors = FALSE
+)
+
+message("Curation table: ", nrow(manual_annotations), " genes, ",
+        sum(manual_annotations$manual_symbol != "NA_symbol"), " with a symbol")
+
+# Every curated ID must be in the annotation table. A missing ID means the biomaRt
+# release differs from the one the table was built against.
+genes_to_update <- manual_annotations$ensembl_gene_id
+missing <- genes_to_update[!genes_to_update %in% gene_annotations$ensembl_gene_id]
+if (length(missing) > 0) {
+  stop(length(missing), " curated gene IDs are not in the annotation table. Set ",
+       "ENSEMBL_RELEASE to the release the curation table was built against. Missing: ",
+       paste(missing, collapse = ", "))
+}
+
+# Merge the curated symbols. manual_confidence stays in the table so that Table S12
+# can report the per-gene grade. It is NA for every gene the curation did not touch.
+gene_annotations <- gene_annotations %>%
+  dplyr::left_join(
+    manual_annotations %>% dplyr::select(ensembl_gene_id, manual_symbol,
+                                         manual_confidence = confidence),
+    by = "ensembl_gene_id"
+  ) %>%
+  dplyr::mutate(
+    # Update gene_symbol with manual annotations (clean version, no suffix)
+    gene_symbol = dplyr::case_when(
+      !is.na(manual_symbol) ~ manual_symbol,
+      TRUE ~ gene_symbol
+    ),
+
+    # Also update the suffixed version
+    gene_symbol_with_suffix = dplyr::case_when(
+      !is.na(manual_symbol) & manual_symbol != "NA_symbol" ~
+        paste0(manual_symbol, "_manual"),
+      TRUE ~ gene_symbol_with_suffix
+    ),
+
+    # Track annotation source
+    annotation_source = dplyr::case_when(
+      !is.na(manual_symbol) & manual_symbol != "NA_symbol" ~ "Manual curation",
+      TRUE ~ annotation_source
+    )
+  ) %>%
+  dplyr::select(-manual_symbol)
+
+annotation_counts <- gene_annotations %>%
+  dplyr::count(annotation_source) %>%
+  dplyr::arrange(desc(n)) %>%
+  dplyr::mutate(percentage = sprintf("%.1f%%", 100 * n / sum(n)))
+
+print(annotation_counts)
+
+message("Annotated: ", sum(gene_annotations$gene_symbol != "NA_symbol"), " of ",
+        nrow(gene_annotations), " genes, ",
+        sum(gene_annotations$annotation_source == "Manual curation"), " by manual curation")
+
+# Lookup keyed by Ensembl ID, the form the result tables and the later scripts merge on.
+gene_lookup <- gene_annotations
+rownames(gene_lookup) <- gene_lookup$ensembl_gene_id
+```
+
+## 3.4 Symbol and source consistency
+
+```{r check_symbol_source_consistency}
+# Step 3 of the annotation reverts description-matched symbols by symbol rather than by
+# Ensembl ID, so any gene whose clean symbol equals one that a lncRNA or pseudogene
+# acquired is reverted as well, including protein-coding genes with a native pig symbol.
+# Such a gene ends with gene_symbol NA_symbol while annotation_source still names a
+# tier, and Table S12 counts by annotation_source. The run stops here with the number
+# and the IDs. The fix is decided once the number is known.
+inconsistent <- gene_annotations %>%
+  dplyr::filter(gene_symbol == "NA_symbol", annotation_source != "Unannotated") %>%
+  dplyr::select(ensembl_gene_id, gene_symbol_with_suffix, annotation_source, gene_biotype)
+
+n_inconsistent <- sum(gene_annotations$gene_symbol == "NA_symbol" &
+                        gene_annotations$annotation_source != "Unannotated")
+
+if (n_inconsistent > 0) {
+  print(inconsistent)
+  stop(n_inconsistent, " genes have gene_symbol NA_symbol but an annotation_source other ",
+       "than Unannotated: ", paste(inconsistent$ensembl_gene_id, collapse = ", "))
+}
+
+message("Every NA_symbol gene has annotation_source Unannotated.")
+```
+
+# 4. DESeq2
+
+## 4.1 Six DESeqDataSet objects
+
+```{r deseq2_setup}
+metadata_4yo <- metadata[metadata$age_group == "4yo", ]
+metadata_8yo <- metadata[metadata$age_group == "8yo", ]
+metadata_wt <- metadata[metadata$genotype == "wt", ]
+metadata_tg <- metadata[metadata$genotype == "tg", ]
+
+count_4yo <- count_data_filtered[, metadata_4yo$sample_id]
+count_8yo <- count_data_filtered[, metadata_8yo$sample_id]
+count_wt <- count_data_filtered[, metadata_wt$sample_id]
+count_tg <- count_data_filtered[, metadata_tg$sample_id]
+
+# 1. All animals: tg vs wt controlling for age
+dds_all <- DESeqDataSetFromMatrix(
+  countData = count_data_filtered,
+  colData = metadata,
+  design = ~ age_group + genotype
+)
+
+# 2. 4yo only: tg vs wt in young animals
+dds_4yo <- DESeqDataSetFromMatrix(
+  countData = count_4yo,
+  colData = metadata_4yo,
+  design = ~ genotype
+)
+
+# 3. 8yo only: tg vs wt in old animals
+dds_8yo <- DESeqDataSetFromMatrix(
+  countData = count_8yo,
+  colData = metadata_8yo,
+  design = ~ genotype
+)
+
+# 4. WT only: normal aging (8yo vs 4yo)
+dds_wt_aging <- DESeqDataSetFromMatrix(
+  countData = count_wt,
+  colData = metadata_wt,
+  design = ~ age_group
+)
+
+# 5. tg only: disease progression (8yo vs 4yo)
+dds_tg_progression <- DESeqDataSetFromMatrix(
+  countData = count_tg,
+  colData = metadata_tg,
+  design = ~ age_group
+)
+
+# 6. Interaction model: age-dependent disease effects
+dds_interaction <- DESeqDataSetFromMatrix(
+  countData = count_data_filtered,
+  colData = metadata,
+  design = ~ age_group + genotype + age_group:genotype
+)
+
+dds_list <- list(dds_all = dds_all, dds_4yo = dds_4yo, dds_8yo = dds_8yo,
+                 dds_wt_aging = dds_wt_aging, dds_tg_progression = dds_tg_progression,
+                 dds_interaction = dds_interaction)
+
+dds_overview <- data.frame(
+  object = names(dds_list),
+  design = sapply(dds_list, function(d) paste(deparse(design(d)), collapse = "")),
+  n_samples = sapply(dds_list, ncol),
+  n_genes = sapply(dds_list, nrow),
+  row.names = NULL
+)
+print(dds_overview)
+```
+
+## 4.2 Fit and contrasts
+
+```{r deseq2_analysis}
+run_deseq_analysis <- function(dds, name) {
+  dds <- DESeq(dds, quiet = TRUE)
+  message("DESeq2 fitted: ", name)
+  return(dds)
+}
+
+dds_all <- run_deseq_analysis(dds_all, "All Animals")
+dds_4yo <- run_deseq_analysis(dds_4yo, "4yo Only")
+dds_8yo <- run_deseq_analysis(dds_8yo, "8yo Only")
+dds_wt_aging <- run_deseq_analysis(dds_wt_aging, "WT Aging")
+dds_tg_progression <- run_deseq_analysis(dds_tg_progression, "tg Progression")
+dds_interaction <- run_deseq_analysis(dds_interaction, "Interaction Model")
+
+# Extract results with specific contrasts
+results_all <- results(dds_all, contrast = c("genotype", "tg", "wt"), alpha = 0.05)
+results_4yo <- results(dds_4yo, contrast = c("genotype", "tg", "wt"), alpha = 0.05)
+results_8yo <- results(dds_8yo, contrast = c("genotype", "tg", "wt"), alpha = 0.05)
+results_wt_aging <- results(dds_wt_aging, contrast = c("age_group", "8yo", "4yo"), alpha = 0.05)
+results_tg_progression <- results(dds_tg_progression, contrast = c("age_group", "8yo", "4yo"), alpha = 0.05)
+results_interaction <- results(dds_interaction, name = "age_group8yo.genotypetg", alpha = 0.05)
+
+# The DESeq2 summary per contrast, the one informative report of the fit.
+analyses <- list(
+  "All Animals (tg vs wt, age controlled)" = results_all,
+  "4yo Only (tg vs wt)" = results_4yo,
+  "8yo Only (tg vs wt)" = results_8yo,
+  "WT Aging (8yo vs 4yo)" = results_wt_aging,
+  "tg Progression (8yo vs 4yo)" = results_tg_progression,
+  "Interaction (age-dependent tg effects)" = results_interaction
+)
+
+for (name in names(analyses)) {
+  message(name)
+  summary(analyses[[name]])
+}
+```
+
+## 4.3 Annotated result tables
+
+```{r process_results_with_annotations}
+# This function defines the schema of the saved results_*_annotated.rds objects. It
+# merges the gene annotation into the DESeq2 result, adds fold_change, direction,
+# abs_log2FC, significance and comparison, orders the columns and sorts by p-value.
+process_results_with_annotations <- function(res, comparison_name, gene_lookup) {
+  # Convert DESeq2 results to dataframe
+  res_df <- as.data.frame(res)
+  res_df$ensembl_gene_id <- rownames(res_df)
+  res_df$comparison <- comparison_name
+
+  # Merge with gene annotations
+  res_df <- merge(res_df, gene_lookup[, c("ensembl_gene_id", "gene_symbol", "external_gene_name",
+                                          "description", "gene_biotype", "chromosome_name")],
+                  by = "ensembl_gene_id", all.x = TRUE)
+
+  # Add useful derived columns
+  res_df$fold_change <- 2^res_df$log2FoldChange
+  res_df$direction <- case_when(
+    is.na(res_df$log2FoldChange) ~ "NA",
+    res_df$log2FoldChange > 0 ~ "Upregulated",
+    res_df$log2FoldChange < 0 ~ "Downregulated",
+    TRUE ~ "No_change"
+  )
+  res_df$abs_log2FC <- abs(res_df$log2FoldChange)
+
+  # Significance categories
+  res_df$significance <- case_when(
+    is.na(res_df$padj) ~ "Not_tested",
+    res_df$padj < 0.001 ~ "Highly_significant",
+    res_df$padj < 0.01 ~ "Very_significant",
+    res_df$padj < 0.05 ~ "Significant",
+    res_df$padj < 0.1 ~ "Marginally_significant",
+    TRUE ~ "Not_significant"
+  )
+
+  # Reorder columns for readability
+  col_order <- c("ensembl_gene_id", "gene_symbol", "external_gene_name", "description",
+                 "comparison", "log2FoldChange", "fold_change", "direction",
+                 "baseMean", "pvalue", "padj", "significance", "gene_biotype",
+                 "chromosome_name", "abs_log2FC")
+
+  existing_cols <- intersect(col_order, colnames(res_df))
+  other_cols <- setdiff(colnames(res_df), existing_cols)
+  res_df <- res_df[, c(existing_cols, other_cols)]
+
+  # Sort by p-value
+  res_df <- res_df[order(res_df$pvalue, na.last = TRUE), ]
+
+  return(res_df)
+}
+
+results_all_annotated <- process_results_with_annotations(results_all, "All_Animals_tg_vs_wt", gene_lookup)
+results_4yo_annotated <- process_results_with_annotations(results_4yo, "4yo_Only_tg_vs_wt", gene_lookup)
+results_8yo_annotated <- process_results_with_annotations(results_8yo, "8yo_Only_tg_vs_wt", gene_lookup)
+results_wt_aging_annotated <- process_results_with_annotations(results_wt_aging, "WT_Aging_8yo_vs_4yo", gene_lookup)
+results_tg_progression_annotated <- process_results_with_annotations(results_tg_progression, "tg_Progression_8yo_vs_4yo", gene_lookup)
+results_interaction_annotated <- process_results_with_annotations(results_interaction, "Interaction_age_dependent_tg_effects", gene_lookup)
+
+annotated_results <- list(
+  results_all_annotated = results_all_annotated,
+  results_4yo_annotated = results_4yo_annotated,
+  results_8yo_annotated = results_8yo_annotated,
+  results_wt_aging_annotated = results_wt_aging_annotated,
+  results_tg_progression_annotated = results_tg_progression_annotated,
+  results_interaction_annotated = results_interaction_annotated
+)
+
+de_summary <- do.call(rbind, lapply(names(annotated_results), function(nm) {
+  r <- annotated_results[[nm]]
+  data.frame(
+    object = nm,
+    comparison = r$comparison[1],
+    n_genes = nrow(r),
+    n_significant = sum(r$padj < 0.05, na.rm = TRUE),
+    n_up = sum(r$padj < 0.05 & r$log2FoldChange > 0, na.rm = TRUE),
+    n_down = sum(r$padj < 0.05 & r$log2FoldChange < 0, na.rm = TRUE)
+  )
+}))
+print(de_summary)
+```
+
+# 5. Save the objects the later scripts read
+
+```{r save_analysis_objects}
+# Six annotated result tables
+saveRDS(results_all_annotated, file.path(SAVED_OBJECTS, "results_all_annotated.rds"))
+saveRDS(results_4yo_annotated, file.path(SAVED_OBJECTS, "results_4yo_annotated.rds"))
+saveRDS(results_8yo_annotated, file.path(SAVED_OBJECTS, "results_8yo_annotated.rds"))
+saveRDS(results_wt_aging_annotated, file.path(SAVED_OBJECTS, "results_wt_aging_annotated.rds"))
+saveRDS(results_tg_progression_annotated, file.path(SAVED_OBJECTS, "results_tg_progression_annotated.rds"))
+saveRDS(results_interaction_annotated, file.path(SAVED_OBJECTS, "results_interaction_annotated.rds"))
+
+# Gene annotation (Table S12), the lookup keyed by Ensembl ID, and the sample metadata
+saveRDS(gene_annotations, file.path(SAVED_OBJECTS, "gene_annotations.rds"))
+saveRDS(gene_lookup, file.path(SAVED_OBJECTS, "gene_lookup.rds"))
+saveRDS(metadata, file.path(SAVED_OBJECTS, "sample_metadata.rds"))
+
+# DESeq2 objects. dds_all feeds the fig1 PCA and the validation script. dds_8yo and
+# dds_interaction are kept for readers who want the fitted models of the two contrasts
+# the manuscript discusses most.
+saveRDS(dds_all, file.path(SAVED_OBJECTS, "dds_all.rds"))
+saveRDS(dds_8yo, file.path(SAVED_OBJECTS, "dds_8yo.rds"))
+saveRDS(dds_interaction, file.path(SAVED_OBJECTS, "dds_interaction.rds"))
+
+# Filtered count matrix (supplementary tables)
+saveRDS(count_data_filtered, file.path(SAVED_OBJECTS, "count_data_filtered.rds"))
+
+message("Wrote 13 objects to ", SAVED_OBJECTS)
+```
+
+# 6. Session information
+
+```{r session_info}
+sessionInfo()
+writeLines(capture.output(sessionInfo()), file.path(BASE_DIR, "results", "session_info.txt"))
+```

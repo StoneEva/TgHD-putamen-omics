@@ -1,0 +1,798 @@
+---
+title: "fig1_model_script_exploratory"
+output: html_document
+---
+
+Data-question and sample-overview chunks parked from fig1_model_script.Rmd. Nothing
+downstream reads anything produced here. The chunks print answers for the manuscript text
+and draw the proteomics PCA comparison of the two normalisations; the Excel workbooks and
+csv files the originals wrote are gone (the supplementary tables script is the one source
+of tables).
+
+```{r setup, warning = TRUE, message = TRUE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE, fig.width = 10, fig.height = 8)
+
+## Shared configuration. Finds the project root and defines every folder.
+.config <- c("config.R", "../config.R", "../../config.R", "scripts_public/config.R")
+.config <- .config[file.exists(.config)][1]
+if (is.na(.config)) stop("config.R not found. Run from the project root or from scripts_public/.")
+source(.config)
+
+library(ggplot2)
+library(patchwork)
+library(readxl)
+library(dplyr)
+library(tidyr)
+
+source(file.path(BASE_DIR, "scripts_public", "08_figures", "helpers", "_common_theme.R"))
+
+script_name <- "fig1_model_script"
+FIG1_OUTPUT <- file.path(FIG_DIR, "fig1_model", "output")
+dir.create(FIG1_OUTPUT, recursive = TRUE, showWarnings = FALSE)
+
+## Inputs, the same objects the main script reads
+rna_producer  <- "01_rnaseq_DE/rnaseq_DE.Rmd"
+prot_producer <- "02_proteomics_DE/proteomics_DE.Rmd"
+val_producer  <- "06_validation/validation_correlations.Rmd"
+results_4yo            <- read_required(file.path(SAVED_OBJECTS, "results_4yo_annotated.rds"), producer = rna_producer)
+results_8yo            <- read_required(file.path(SAVED_OBJECTS, "results_8yo_annotated.rds"), producer = rna_producer)
+results_all            <- read_required(file.path(SAVED_OBJECTS, "results_all_annotated.rds"), producer = rna_producer)
+results_wt_aging       <- read_required(file.path(SAVED_OBJECTS, "results_wt_aging_annotated.rds"), producer = rna_producer)
+results_tg_progression <- read_required(file.path(SAVED_OBJECTS, "results_tg_progression_annotated.rds"), producer = rna_producer)
+results_interaction    <- read_required(file.path(SAVED_OBJECTS, "results_interaction_annotated.rds"), producer = rna_producer)
+prot_log2       <- read_required(file.path(SAVED_OBJECTS, "prot_log2_filtered_age_normalized.rds"), producer = prot_producer)
+prot_metadata   <- read_required(file.path(SAVED_OBJECTS, "metadata_proteomics_complete.rds"), producer = prot_producer)
+prot_res_4yo    <- read_required(file.path(SAVED_OBJECTS, "prot_4yo_results_age_normalized.rds"), producer = prot_producer)
+prot_res_old    <- read_required(file.path(SAVED_OBJECTS, "prot_old_results_age_normalized.rds"), producer = prot_producer)
+prot_annotation <- read_required(file.path(SAVED_OBJECTS, "prot_protein_annotation.rds"), producer = prot_producer)
+qpcr_validation     <- read_required(file.path(SAVED_OBJECTS, "qpcr_validation_results.rds"), producer = val_producer)
+rna_prot_genelevel  <- read_required(file.path(SAVED_OBJECTS, "rna_prot_genelevel_correlation.rds"), producer = val_producer)
+rna_prot_samplelevel <- read_required(file.path(SAVED_OBJECTS, "rna_prot_samplelevel_correlation.rds"), producer = val_producer)
+rna_prot_nes        <- read_required(file.path(SAVED_OBJECTS, "rna_prot_pathway_nes_correlation.rds"), producer = val_producer)
+gsea_master <- read_required(file.path(GSEA_DIR, "GSEA_master_results.rds"), producer = "04_gsea/gsea_main.Rmd")
+```
+
+# 1. Proteomics PCAs, both normalisations, all and per age
+
+Ten PNG and PDF files go to FIG1_OUTPUT (fig1_supp_PCA_prot_*). No figure uses them.
+
+```{r prot_pca_normall_vs_agenorm}
+# =============================================================================
+# CHUNK 8C: COMPREHENSIVE PROTEOMICS PCA (NORMALL + AGE-NORM × ALL/YOUNG/OLD)
+# =============================================================================
+
+cat("=== COMPREHENSIVE PROTEOMICS PCA ===\n\n")
+
+## ---- Load normall data ----
+prot_normall_path <- file.path(BASE_DIR, "saved_objects", "prot_log2_filtered_normall.rds")
+if (!file.exists(prot_normall_path)) {
+  cat("WARNING: normall data not found, skipping normall PCAs\n")
+  prot_log2_normall <- NULL
+} else {
+  prot_log2_normall <- readRDS(prot_normall_path)
+  cat("Normall data:", nrow(prot_log2_normall), "proteins ×", ncol(prot_log2_normall), "samples\n")
+}
+
+## ---- Helper: create proteomics PCA ----
+create_prot_pca <- function(expr_matrix, metadata, sample_mask = NULL,
+                            title, subtitle, match_col = NULL) {
+  
+  if (!is.null(sample_mask)) {
+    expr_matrix <- expr_matrix[, sample_mask, drop = FALSE]
+  }
+  
+  ## Remove proteins with NAs
+  complete <- expr_matrix[complete.cases(expr_matrix), ]
+  cat("  ", title, ":", ncol(complete), "samples,", nrow(complete), "proteins (complete cases)\n")
+  
+  if (ncol(complete) < 3) {
+    cat("    Skipping — too few samples\n")
+    return(NULL)
+  }
+  
+  pca <- prcomp(t(complete), center = TRUE, scale. = TRUE)
+  var_exp <- round(100 * (pca$sdev^2 / sum(pca$sdev^2)))
+  
+  pca_df <- data.frame(
+    PC1 = pca$x[, 1],
+    PC2 = pca$x[, 2],
+    sample = rownames(pca$x),
+    stringsAsFactors = FALSE
+  )
+  
+  ## Match metadata
+  if (!is.null(match_col) && match_col %in% names(metadata)) {
+    idx <- match(pca_df$sample, metadata[[match_col]])
+  } else {
+    idx <- match(pca_df$sample, rownames(metadata))
+    if (sum(!is.na(idx)) == 0) {
+      for (col in c("sample_id", "sample_id_clean", "pig_id")) {
+        if (col %in% names(metadata)) {
+          idx <- match(pca_df$sample, metadata[[col]])
+          if (sum(!is.na(idx)) > 0) break
+        }
+      }
+    }
+  }
+  
+  if (sum(!is.na(idx)) == 0) {
+    cat("    WARNING: Could not match metadata\n")
+    return(NULL)
+  }
+  
+  pca_df <- cbind(pca_df, metadata[idx, , drop = FALSE])
+  
+  ## Standardize genotype
+  geno_col <- names(pca_df)[tolower(names(pca_df)) == "genotype"][1]
+  if (!is.na(geno_col)) {
+    pca_df$Genotype <- gsub("wt|WT", "WT", gsub("tg|TG|Tg", "TgHD", pca_df[[geno_col]]))
+    pca_df$Genotype <- factor(pca_df$Genotype, levels = c("WT", "TgHD"))
+  }
+  
+  ## Standardize age
+  age_col <- names(pca_df)[tolower(names(pca_df)) %in%
+                            c("age_category_precise", "age_years", "age_group")][1]
+  if (!is.na(age_col)) {
+    if (is.numeric(pca_df[[age_col]])) {
+      pca_df$Age_Group <- ifelse(pca_df[[age_col]] < 6, "Young (4yo)", "Old (7-8yo)")
+    } else {
+      pca_df$Age_Group <- ifelse(grepl("4", pca_df[[age_col]]), "Young (4yo)", "Old (7-8yo)")
+    }
+    pca_df$Age_Group <- factor(pca_df$Age_Group, levels = c("Young (4yo)", "Old (7-8yo)"))
+  }
+  
+  ## Plot
+  p <- ggplot(pca_df, aes(x = PC1, y = PC2)) +
+    geom_point(aes(color = Genotype, shape = Age_Group), size = 3.5, alpha = PCA_POINT_ALPHA) +
+    scale_color_manual(values = GENOTYPE_COLORS, name = "Genotype") +   # 2026-10-04: shared pair, was red/darkblue
+    scale_shape_manual(values = c("Young (4yo)" = 16, "Old (7-8yo)" = 17), name = "Age") +
+    labs(
+      title = title,
+      subtitle = paste0(subtitle, " (n = ", ncol(expr_matrix), ")"),
+      x = paste0("PC1 (", var_exp[1], "% variance)"),
+      y = paste0("PC2 (", var_exp[2], "% variance)")
+    ) +
+    theme_manuscript_compact(base_size = 9) +
+    theme(legend.position = "right")
+  
+  return(list(plot = p, pca_df = pca_df, var_explained = var_exp))
+}
+
+## ---- Identify age groups in metadata ----
+age_col <- names(prot_metadata)[tolower(names(prot_metadata)) %in%
+                                  c("age_category_precise", "age_years")][1]
+
+if (is.numeric(prot_metadata[[age_col]])) {
+  young_samples <- prot_metadata$sample_id[prot_metadata[[age_col]] < 6]
+  old_samples   <- prot_metadata$sample_id[prot_metadata[[age_col]] >= 7]
+} else {
+  young_samples <- prot_metadata$sample_id[grepl("4", prot_metadata[[age_col]])]
+  old_samples   <- prot_metadata$sample_id[!grepl("4", prot_metadata[[age_col]])]
+}
+
+cat("Young samples:", length(young_samples), "\n")
+cat("Old samples:", length(old_samples), "\n\n")
+
+## ---- AGE-NORMALIZED PCAs ----
+cat("--- AGE-NORMALIZED ---\n")
+
+pca_agenorm_all <- create_prot_pca(prot_log2, prot_metadata, NULL,
+                                    "Proteomics PCA (age-norm)", "All samples")
+
+young_in_matrix <- intersect(young_samples, colnames(prot_log2))
+old_in_matrix   <- intersect(old_samples, colnames(prot_log2))
+
+pca_agenorm_young <- create_prot_pca(prot_log2, prot_metadata, young_in_matrix,
+                                      "Proteomics PCA (age-norm)", "Young only")
+
+pca_agenorm_old <- create_prot_pca(prot_log2, prot_metadata, old_in_matrix,
+                                    "Proteomics PCA (age-norm)", "Old only")
+
+## ---- NORMALL PCAs ----
+cat("\n--- NORMALL ---\n")
+
+if (!is.null(prot_log2_normall)) {
+  ## Load normall metadata
+  normall_meta_path <- file.path(BASE_DIR, "saved_objects", "metadata_normall_complete.rds")
+  if (file.exists(normall_meta_path)) {
+    prot_metadata_normall <- readRDS(normall_meta_path)
+  } else {
+    prot_metadata_normall <- prot_metadata  ## fallback
+    cat("  Using main metadata for normall (normall-specific not found)\n")
+  }
+  
+  pca_normall_all <- create_prot_pca(prot_log2_normall, prot_metadata_normall, NULL,
+                                      "Proteomics PCA (normall)", "All samples")
+  
+  young_in_normall <- intersect(young_samples, colnames(prot_log2_normall))
+  old_in_normall   <- intersect(old_samples, colnames(prot_log2_normall))
+  
+  pca_normall_young <- create_prot_pca(prot_log2_normall, prot_metadata_normall, young_in_normall,
+                                        "Proteomics PCA (normall)", "Young only")
+  
+  pca_normall_old <- create_prot_pca(prot_log2_normall, prot_metadata_normall, old_in_normall,
+                                      "Proteomics PCA (normall)", "Old only")
+} else {
+  pca_normall_all <- pca_normall_young <- pca_normall_old <- NULL
+}
+
+## ---- Combined panels ----
+cat("\nAssembling combined panels...\n")
+
+## Age-normalized panel
+p_agenorm_panel <- pca_agenorm_all$plot + pca_agenorm_young$plot + pca_agenorm_old$plot +
+  plot_layout(ncol = 3) +
+  plot_annotation(
+    title = "Proteomics PCA — Age-normalized",
+    tag_levels = "A"
+  ) &
+  theme(plot.tag = element_text(size = 11, face = "bold"))
+
+print(p_agenorm_panel)
+
+## Normall panel
+if (!is.null(pca_normall_all)) {
+  p_normall_panel <- pca_normall_all$plot + pca_normall_young$plot + pca_normall_old$plot +
+    plot_layout(ncol = 3) +
+    plot_annotation(
+      title = "Proteomics PCA — Normall (all samples normalized together)",
+      tag_levels = "A"
+    ) &
+    theme(plot.tag = element_text(size = 11, face = "bold"))
+  
+  print(p_normall_panel)
+}
+
+## ---- Save ----
+cat("\nSaving proteomics PCA plots...\n")
+
+ggsave(file.path(FIG1_OUTPUT, "fig1_supp_PCA_prot_agenorm_all.png"),
+       pca_agenorm_all$plot, width = 5, height = 4, dpi = 300, bg = "white")
+ggsave(file.path(FIG1_OUTPUT, "fig1_supp_PCA_prot_agenorm_young.png"),
+       pca_agenorm_young$plot, width = 5, height = 4, dpi = 300, bg = "white")
+ggsave(file.path(FIG1_OUTPUT, "fig1_supp_PCA_prot_agenorm_old.png"),
+       pca_agenorm_old$plot, width = 5, height = 4, dpi = 300, bg = "white")
+ggsave(file.path(FIG1_OUTPUT, "fig1_supp_PCA_prot_agenorm_panel.png"),
+       p_agenorm_panel, width = 14, height = 5, dpi = 300, bg = "white")
+ggsave(file.path(FIG1_OUTPUT, "fig1_supp_PCA_prot_agenorm_panel.pdf"),
+       p_agenorm_panel, width = 14, height = 5, device = "pdf")
+
+if (!is.null(pca_normall_all)) {
+  ggsave(file.path(FIG1_OUTPUT, "fig1_supp_PCA_prot_normall_all.png"),
+         pca_normall_all$plot, width = 5, height = 4, dpi = 300, bg = "white")
+  ggsave(file.path(FIG1_OUTPUT, "fig1_supp_PCA_prot_normall_young.png"),
+         pca_normall_young$plot, width = 5, height = 4, dpi = 300, bg = "white")
+  ggsave(file.path(FIG1_OUTPUT, "fig1_supp_PCA_prot_normall_old.png"),
+         pca_normall_old$plot, width = 5, height = 4, dpi = 300, bg = "white")
+  ggsave(file.path(FIG1_OUTPUT, "fig1_supp_PCA_prot_normall_panel.png"),
+         p_normall_panel, width = 14, height = 5, dpi = 300, bg = "white")
+  ggsave(file.path(FIG1_OUTPUT, "fig1_supp_PCA_prot_normall_panel.pdf"),
+         p_normall_panel, width = 14, height = 5, device = "pdf")
+}
+
+cat("✓ All proteomics PCAs saved\n\n")
+
+```
+
+# 2. Data questions for the manuscript text
+
+Printed answers only. The eight-sheet workbook the original wrote after the questions
+is gone.
+
+```{r data_questions}
+# =============================================================================
+# CHUNK 9B: DATA QUESTIONS FOR MANUSCRIPT
+# =============================================================================
+
+cat("=============================================================================\n")
+cat("DATA QUESTIONS FOR MANUSCRIPT\n")
+cat("=============================================================================\n\n")
+
+# ---- Q1: Overlap between 4yo and 8yo DEGs ----
+cat("=== Q1: 4yo DEGs present in 8yo? ===\n\n")
+
+sig_4yo <- results_4yo %>% dplyr::filter(!is.na(padj) & padj < 0.05)
+sig_8yo <- results_8yo %>% dplyr::filter(!is.na(padj) & padj < 0.05)
+
+overlap_4_8 <- sig_4yo %>%
+  dplyr::filter(ensembl_gene_id %in% sig_8yo$ensembl_gene_id)
+
+cat("4yo DEGs:", nrow(sig_4yo), "\n")
+cat("8yo DEGs:", nrow(sig_8yo), "\n")
+cat("Shared:", nrow(overlap_4_8), "\n\n")
+
+if (nrow(overlap_4_8) > 0) {
+  for (i in seq_len(nrow(overlap_4_8))) {
+    gid <- overlap_4_8$ensembl_gene_id[i]
+    fc_4 <- overlap_4_8$log2FoldChange[i]
+    fc_8 <- sig_8yo$log2FoldChange[sig_8yo$ensembl_gene_id == gid]
+    cat(sprintf("  %s:  4yo LFC = %+.2f  |  8yo LFC = %+.2f  |  %s\n",
+                overlap_4_8$gene_symbol[i], fc_4, fc_8,
+                ifelse(sign(fc_4) == sign(fc_8), "SAME direction", "OPPOSITE")))
+  }
+}
+cat("\n")
+
+# ---- Q2: Interaction vs 8yo DEG overlap ----
+cat("=== Q2: Interaction genes vs 8yo DEGs ===\n\n")
+
+sig_interaction <- results_interaction %>% dplyr::filter(!is.na(padj) & padj < 0.05)
+
+overlap_int_8yo <- sig_interaction %>%
+  dplyr::filter(ensembl_gene_id %in% sig_8yo$ensembl_gene_id)
+
+cat("Interaction DEGs:", nrow(sig_interaction), "\n")
+cat("  Positive (effect worsens with age):", sum(sig_interaction$log2FoldChange > 0), "\n")
+cat("  Negative (effect lessens with age):", sum(sig_interaction$log2FoldChange < 0), "\n")
+cat("Overlap with 8yo DEGs:", nrow(overlap_int_8yo), "of", nrow(sig_interaction),
+    sprintf("(%.0f%%)\n\n", 100 * nrow(overlap_int_8yo) / nrow(sig_interaction)))
+
+# ---- Q3: Top 10 DEGs at 8yo by padj and by |log2FC| ----
+cat("=== Q3: Top 10 DEGs at 8yo ===\n\n")
+
+cat("By adjusted p-value:\n")
+top_padj <- sig_8yo %>%
+  dplyr::filter(gene_symbol != "NA_symbol") %>%
+  dplyr::arrange(padj) %>%
+  head(10)
+
+for (i in seq_len(nrow(top_padj))) {
+  cat(sprintf("  %2d. %-15s  LFC = %+6.2f  padj = %.2e  baseMean = %7.0f\n",
+              i, top_padj$gene_symbol[i], top_padj$log2FoldChange[i],
+              top_padj$padj[i], top_padj$baseMean[i]))
+}
+
+cat("\nBy |log2FC| (baseMean > 50):\n")
+top_fc <- sig_8yo %>%
+  dplyr::filter(gene_symbol != "NA_symbol", baseMean > 50) %>%
+  dplyr::arrange(desc(abs(log2FoldChange))) %>%
+  head(10)
+
+for (i in seq_len(nrow(top_fc))) {
+  cat(sprintf("  %2d. %-15s  LFC = %+6.2f  padj = %.2e  baseMean = %7.0f\n",
+              i, top_fc$gene_symbol[i], top_fc$log2FoldChange[i],
+              top_fc$padj[i], top_fc$baseMean[i]))
+}
+cat("\n")
+
+# ---- Q4: HD-relevant genes ----
+cat("=== Q4: HD-relevant genes in our data ===\n\n")
+
+hd_genes <- c(
+  ## MSN/striatal markers
+  "PPP1R1B", "DRD1", "DRD2", "PENK", "TAC1", "ADORA2A",
+  ## Classic HD genes
+  "HTT", "BDNF", "REST", "CREB1",
+  ## Synaptic
+  "HOMER1", "SNAP25", "SYN1", "DLG4", "GRIN1", "GRIN2A", "GRIN2B",
+  ## Calcium
+  "CAMKV", "CAMK2A", "CALB1", "CALB2",
+  ## Glia
+  "GFAP", "AIF1", "MBP", "OLIG2", "C3",
+  ## Mitochondrial
+  "PPARGC1A", "TFAM", "VDAC1",
+  ## Cell death
+  "BOK", "BCL2", "BAX", "CASP3",
+  ## From our volcano
+  "S100A4", "RELN", "RBFOX3", "SLC7A11", "NRGN", "ADCY5"
+)
+
+hd_in_data <- results_8yo %>%
+  dplyr::filter(gene_symbol %in% hd_genes) %>%
+  dplyr::arrange(gene_symbol) %>%
+  dplyr::select(gene_symbol, log2FoldChange, padj, baseMean)
+
+cat(sprintf("HD-relevant genes found in data: %d / %d\n\n", nrow(hd_in_data), length(hd_genes)))
+
+for (i in seq_len(nrow(hd_in_data))) {
+  row <- hd_in_data[i, ]
+  sig_flag <- if (!is.na(row$padj) && row$padj < 0.05) "***" else "   "
+  cat(sprintf("  %-12s  LFC = %+6.2f  padj = %s  baseMean = %7.0f  %s\n",
+              row$gene_symbol, row$log2FoldChange,
+              ifelse(is.na(row$padj), "      NA", sprintf("%.2e", row$padj)),
+              row$baseMean, sig_flag))
+}
+cat("\n")
+
+# ---- Q5: Validation summary (from loaded objects) ----
+cat("=== Q5: Validation summary ===\n\n")
+
+cat("qPCR vs RNA-seq (8yo, 14 genes):\n")
+cat(sprintf("  Pearson r = %.3f (p = %.2e)\n",
+            qpcr_validation$correlation$pearson_r,
+            qpcr_validation$correlation$p_value))
+cat(sprintf("  Direction concordance: %.0f%%\n\n",
+            qpcr_validation$correlation$concordance_pct))
+
+cat("RNA-Protein gene-level FC:\n")
+cat(sprintf("  All genes: r = %.3f (n = %d)\n",
+            rna_prot_genelevel$correlation$pearson_r_all,
+            rna_prot_genelevel$correlation$n_matched))
+if (!is.na(rna_prot_genelevel$correlation$pearson_r_degs)) {
+  cat(sprintf("  RNA DEGs only: r = %.3f (n = %d)\n",
+              rna_prot_genelevel$correlation$pearson_r_degs,
+              rna_prot_genelevel$correlation$n_degs_matched))
+}
+
+cat(sprintf("\nRNA-Protein sample-level:\n  Mean r = %.3f (range %.3f–%.3f)\n\n",
+            mean(rna_prot_samplelevel$pearson_r),
+            min(rna_prot_samplelevel$pearson_r),
+            max(rna_prot_samplelevel$pearson_r)))
+
+cat("RNA-Protein pathway NES:\n")
+if (!is.null(rna_prot_nes$combined)) {
+  cat(sprintf("  Combined r = %.3f (%d pathways)\n",
+              rna_prot_nes$combined$pearson_r,
+              rna_prot_nes$combined$n_pathways))
+}
+cat("\n")
+
+# ---- Q6: Top 10 proteins by padj (DAPs) ----
+cat("=== Q6: Top proteins by adjusted p-value (age-normalized old) ===\n\n")
+
+top_prot <- prot_res_old %>%
+  dplyr::filter(!is.na(gene_symbol), gene_symbol != "") %>%
+  dplyr::arrange(adj.P.Val) %>%
+  head(10)
+
+cat("Top 10 proteins (old TG vs WT, n = 19):\n")
+for (i in seq_len(nrow(top_prot))) {
+  cat(sprintf("  %2d. %-15s  logFC = %+6.3f  adj.P = %.4f  nominal p = %.2e  %s\n",
+              i, top_prot$gene_symbol[i], top_prot$logFC[i],
+              top_prot$adj.P.Val[i], top_prot$P.Value[i],
+              ifelse(top_prot$adj.P.Val[i] < 0.05, "*** FDR SIG", "")))
+}
+
+cat(sprintf("\nTotal DAPs (FDR < 0.05): %d\n", sum(prot_res_old$adj.P.Val < 0.05, na.rm = TRUE)))
+cat(sprintf("Nominally significant (p < 0.05): %d\n\n", sum(prot_res_old$P.Value < 0.05, na.rm = TRUE)))
+
+# ---- Q7: CAMKV discordance check ----
+cat("=== Q7: CAMKV (only discordant qPCR gene) ===\n\n")
+
+camkv_rna <- results_8yo %>% dplyr::filter(gene_symbol == "CAMKV")
+camkv_qpcr <- qpcr_validation$merged_data %>% dplyr::filter(gene_symbol == "CAMKV")
+
+if (nrow(camkv_rna) > 0 & nrow(camkv_qpcr) > 0) {
+  cat(sprintf("  RNA-seq:  LFC = %+.2f  padj = %.2e  baseMean = %.0f\n",
+              camkv_rna$log2FoldChange[1], camkv_rna$padj[1], camkv_rna$baseMean[1]))
+  cat(sprintf("  qPCR:     LFC = %+.2f\n", camkv_qpcr$qpcr_log2FC[1]))
+  cat("  Note: CAMKV is a CaM kinase-like protein enriched in striatum.\n")
+  cat("  Discordance may reflect post-transcriptional regulation or\n")
+  cat("  primer efficiency differences at low fold-change magnitudes.\n")
+}
+
+# ---- Q8: Up vs Down at 8yo ----
+cat("=== Q8: DEG direction summary at 8yo ===\n\n")
+
+n_up_8yo <- sum(sig_8yo$log2FoldChange > 0, na.rm = TRUE)
+n_down_8yo <- sum(sig_8yo$log2FoldChange < 0, na.rm = TRUE)
+cat(sprintf("8yo DEGs: %d total | %d up (%.0f%%) | %d down (%.0f%%)\n",
+            nrow(sig_8yo), n_up_8yo, 100 * n_up_8yo / nrow(sig_8yo),
+            n_down_8yo, 100 * n_down_8yo / nrow(sig_8yo)))
+
+n_up_4yo <- sum(sig_4yo$log2FoldChange > 0, na.rm = TRUE)
+n_down_4yo <- sum(sig_4yo$log2FoldChange < 0, na.rm = TRUE)
+cat(sprintf("4yo DEGs: %d total | %d up | %d down\n\n", nrow(sig_4yo), n_up_4yo, n_down_4yo))
+
+# ---- Q9: WT Aging and TG Progression DEG counts ----
+cat("=== Q9: WT Aging and TG Progression DEGs ===\n\n")
+
+sig_wt_aging <- results_wt_aging %>% dplyr::filter(!is.na(padj) & padj < 0.05)
+sig_tg_prog <- results_tg_progression %>% dplyr::filter(!is.na(padj) & padj < 0.05)
+
+cat(sprintf("WT Aging (8y vs 4y): %d DEGs (%d up, %d down)\n",
+            nrow(sig_wt_aging),
+            sum(sig_wt_aging$log2FoldChange > 0),
+            sum(sig_wt_aging$log2FoldChange < 0)))
+cat(sprintf("TG Progression (8y vs 4y): %d DEGs (%d up, %d down)\n",
+            nrow(sig_tg_prog),
+            sum(sig_tg_prog$log2FoldChange > 0),
+            sum(sig_tg_prog$log2FoldChange < 0)))
+
+## How much more dysregulation in TG vs WT aging?
+cat(sprintf("Ratio TG/WT aging DEGs: %.1fx\n\n",
+            nrow(sig_tg_prog) / max(nrow(sig_wt_aging), 1)))
+
+# ---- Q10: KEGG pathway significance summary ----
+cat("=== Q10: KEGG neurodegenerative pathway FDR summary ===\n\n")
+
+neuro_pathways <- c("Huntington disease", "Parkinson disease", "Alzheimer disease",
+                    "Pathways of neurodegeneration - multiple diseases",
+                    "Amyotrophic lateral sclerosis", "Prion disease",
+                    "Spinocerebellar ataxia")
+
+for (db_name in c("kegg_human")) {
+  for (mod_name in c("rnaseq", "prot_normall")) {
+    for (age_name in names(gsea_master[[db_name]][[mod_name]])) {
+      gsea_obj <- gsea_master[[db_name]][[mod_name]][[age_name]]
+      if (is.null(gsea_obj)) next
+      if (inherits(gsea_obj, "gseaResult")) {
+        gsea_df <- as.data.frame(gsea_obj@result)
+      } else if (is.data.frame(gsea_obj)) {
+        gsea_df <- gsea_obj
+      } else next
+
+      path_col <- if ("Description" %in% names(gsea_df)) "Description" else "pathway"
+      neuro_rows <- gsea_df %>% dplyr::filter(.data[[path_col]] %in% neuro_pathways)
+
+      if (nrow(neuro_rows) > 0) {
+        cat(sprintf("  %s / %s / %s:\n", db_name, mod_name, age_name))
+        for (j in seq_len(nrow(neuro_rows))) {
+          cat(sprintf("    %-45s  NES = %+5.2f  FDR = %.3f  %s\n",
+                      neuro_rows[[path_col]][j],
+                      neuro_rows$NES[j],
+                      neuro_rows$p.adjust[j],
+                      ifelse(neuro_rows$p.adjust[j] < 0.05, "***", "")))
+        }
+      }
+    }
+  }
+}
+cat("\n")
+
+# ---- Q11: Proteomics top 10 at 4yo ----
+cat("=== Q11: Top proteins by adjusted p-value (age-normalized 4yo) ===\n\n")
+
+top_prot_4yo <- prot_res_4yo %>%
+  dplyr::filter(!is.na(gene_symbol), gene_symbol != "") %>%
+  dplyr::arrange(adj.P.Val) %>%
+  head(10)
+
+cat("Top 10 proteins (4yo TG vs WT, n = 8):\n")
+for (i in seq_len(nrow(top_prot_4yo))) {
+  cat(sprintf("  %2d. %-15s  logFC = %+6.3f  adj.P = %.4f  nominal p = %.2e  %s\n",
+              i, top_prot_4yo$gene_symbol[i], top_prot_4yo$logFC[i],
+              top_prot_4yo$adj.P.Val[i], top_prot_4yo$P.Value[i],
+              ifelse(top_prot_4yo$adj.P.Val[i] < 0.05, "*** FDR SIG", "")))
+}
+cat(sprintf("\nTotal DAPs 4yo (FDR < 0.05): %d\n", sum(prot_res_4yo$adj.P.Val < 0.05, na.rm = TRUE)))
+cat(sprintf("Nominally significant (p < 0.05): %d\n\n", sum(prot_res_4yo$P.Value < 0.05, na.rm = TRUE)))
+
+# ---- Q12: HD genes in proteomics ----
+cat("=== Q12: HD-relevant genes in proteomics ===\n\n")
+
+hd_in_prot_old <- prot_res_old %>%
+  dplyr::filter(gene_symbol %in% hd_genes) %>%
+  dplyr::arrange(gene_symbol) %>%
+  dplyr::select(gene_symbol, logFC, adj.P.Val, P.Value)
+
+cat(sprintf("HD-relevant proteins found (old): %d / %d\n", nrow(hd_in_prot_old), length(hd_genes)))
+for (i in seq_len(nrow(hd_in_prot_old))) {
+  row <- hd_in_prot_old[i, ]
+  cat(sprintf("  %-12s  logFC = %+6.3f  adj.P = %.4f  p = %.2e\n",
+              row$gene_symbol, row$logFC, row$adj.P.Val, row$P.Value))
+}
+cat("\n")
+
+cat("\n=============================================================================\n")
+cat("DATA QUESTIONS COMPLETE\n")
+cat("=============================================================================\n")
+```
+
+# 3. Sample overview and omics detection counts
+
+Reads the hand-maintained sample overview workbook in sources/ (an external input that no
+script produces) and prints the per-group sample summary and the detection counts for the
+manuscript text. The eleven-sheet workbook and the csv files the original wrote are gone.
+
+```{r sample_overview}
+# SAMPLE OVERVIEW AND OMICS DETECTION COUNTS
+# =============================================================================
+
+
+
+# =============================================================================
+# PART 1: Load sample overview from Excel
+# =============================================================================
+
+cat("PART 1: Loading sample overview...\n\n")
+
+sample_overview_path <- file.path(BASE_DIR, "sources", "Overview_of_project_samples_with_analyses.xlsx")
+
+if (file.exists(sample_overview_path)) {
+  sample_overview <- read_excel(sample_overview_path)
+  cat("  ✓ Loaded from:", sample_overview_path, "\n")
+  cat("  Rows:", nrow(sample_overview), "| Columns:", ncol(sample_overview), "\n")
+  cat("  Column names:", paste(names(sample_overview), collapse = ", "), "\n\n")
+} else {
+  stop("Sample overview file not found at: ", sample_overview_path)
+}
+
+# =============================================================================
+# PART 2: Clean and standardize sample overview
+# =============================================================================
+
+cat("PART 2: Cleaning sample overview...\n\n")
+
+sample_clean <- sample_overview %>%
+  dplyr::select(
+    Animal_ID = Pig,
+    Genotype,
+    Age_Years,
+    rnaseq_file,
+    qPCR,
+    proteomics,
+    `Htt aggregates`,
+    cytok,
+    PBS_wash
+  ) %>%
+  dplyr::mutate(
+    Age_Group = dplyr::case_when(
+      Age_Years < 6 ~ "Young (4 years)",
+      TRUE ~ "Old (7-9 years)"
+    ),
+    Genotype = dplyr::case_when(
+      Genotype == "tg" ~ "Transgenic (TgHD)",
+      Genotype == "wt" ~ "Wild-type",
+      TRUE ~ Genotype
+    ),
+    RNA_sequencing = ifelse(!is.na(rnaseq_file), "Yes", "No"),
+    Proteomics = ifelse(!is.na(proteomics), "Yes", "No"),
+    qPCR_validation = ifelse(!is.na(qPCR), "Yes", "No"),
+    HTT_aggregation_assay = ifelse(!is.na(`Htt aggregates`), "Yes", "No"),
+    CSF_cytokines = dplyr::case_when(
+      cytok == "cytok" ~ "Yes",
+      cytok == "cytok?" ~ "Pending",
+      TRUE ~ "No"
+    ),
+    PBS_wash_control = ifelse(PBS_wash == "PBS_yes", "Yes", "No")
+  ) %>%
+  dplyr::select(
+    Animal_ID, Genotype, Age_Years, Age_Group,
+    RNA_sequencing, Proteomics, qPCR_validation,
+    HTT_aggregation_assay, CSF_cytokines, PBS_wash_control
+  ) %>%
+  dplyr::arrange(Age_Group, Genotype, Animal_ID)
+
+cat("  Clean sample overview:\n")
+print(head(sample_clean))
+cat("  Columns:", paste(names(sample_clean), collapse = ", "), "\n\n")
+
+# =============================================================================
+# PART 3: Create sample summary table
+# =============================================================================
+
+cat("PART 3: Creating sample summary...\n\n")
+
+sample_summary <- sample_clean %>%
+  dplyr::group_by(Age_Group, Genotype) %>%
+  dplyr::summarise(
+    N_animals = dplyr::n(),
+    N_RNAseq = sum(RNA_sequencing == "Yes"),
+    N_Proteomics = sum(Proteomics == "Yes"),
+    N_qPCR = sum(qPCR_validation == "Yes"),
+    .groups = "drop"
+  )
+
+cat("Sample summary:\n")
+print(sample_summary)
+
+
+# =============================================================================
+# PART 7: Omics detection overview (for manuscript text)
+# =============================================================================
+
+cat("\nPART 7: Omics detection overview...\n\n")
+
+## ---- RNA-seq: detected and annotated genes ----
+
+n_tested_rna <- nrow(results_8yo)
+n_annotated_rna <- sum(!is.na(results_8yo$gene_symbol) &
+                        results_8yo$gene_symbol != "" &
+                        results_8yo$gene_symbol != "NA_symbol")
+n_degs_8yo <- sum(results_8yo$padj < 0.05, na.rm = TRUE)
+n_degs_4yo <- sum(results_4yo$padj < 0.05, na.rm = TRUE)
+
+cat("RNA-seq detection:\n")
+cat(sprintf("  Total genes tested (in DESeq2):       %d\n", n_tested_rna))
+cat(sprintf("  With gene symbol annotation:           %d (%.1f%%)\n",
+            n_annotated_rna, 100 * n_annotated_rna / n_tested_rna))
+cat(sprintf("  DEGs at 4yo (FDR < 0.05):              %d\n", n_degs_4yo))
+cat(sprintf("  DEGs at 8yo (FDR < 0.05):              %d\n", n_degs_8yo))
+
+## ---- Proteomics: detected and annotated proteins ----
+n_proteins_total <- nrow(prot_log2)
+n_proteins_annotated <- sum(!is.na(prot_annotation$gene_symbol) &
+                             prot_annotation$gene_symbol != "")
+n_daps_4yo <- sum(prot_res_4yo$adj.P.Val < 0.05, na.rm = TRUE)
+n_daps_old <- sum(prot_res_old$adj.P.Val < 0.05, na.rm = TRUE)
+n_nominal_4yo <- sum(prot_res_4yo$P.Value < 0.05, na.rm = TRUE)
+n_nominal_old <- sum(prot_res_old$P.Value < 0.05, na.rm = TRUE)
+
+cat("\nProteomics detection:\n")
+cat(sprintf("  Total proteins quantified:              %d\n", n_proteins_total))
+cat(sprintf("  With gene symbol annotation:            %d (%.1f%%)\n",
+            n_proteins_annotated, 100 * n_proteins_annotated / n_proteins_total))
+cat(sprintf("  DAPs at 4yo (FDR < 0.05):               %d  (nominal p<0.05: %d)\n",
+            n_daps_4yo, n_nominal_4yo))
+cat(sprintf("  DAPs at 7-8yo (FDR < 0.05):             %d  (nominal p<0.05: %d)\n",
+            n_daps_old, n_nominal_old))
+
+## ---- GSEA: pathway counts per database/comparison ----
+cat("\nGSEA pathway counts (tested / significant FDR < 0.05):\n")
+
+gsea_overview <- data.frame(
+  database = character(),
+  modality = character(),
+  comparison = character(),
+  n_tested = integer(),
+  n_significant = integer(),
+  n_positive_NES = integer(),
+  n_negative_NES = integer(),
+  stringsAsFactors = FALSE
+)
+
+for (db_name in c("kegg_pig", "kegg_human", "go_pig", "go_human", "reactome")) {
+  if (is.null(gsea_master[[db_name]])) next
+  for (mod_name in names(gsea_master[[db_name]])) {
+    for (age_name in names(gsea_master[[db_name]][[mod_name]])) {
+      gsea_obj <- gsea_master[[db_name]][[mod_name]][[age_name]]
+      if (is.null(gsea_obj)) next
+
+      ## Handle nested GO lists
+      if (inherits(gsea_obj, "gseaResult")) {
+        gsea_df <- as.data.frame(gsea_obj@result)
+      } else if (is.list(gsea_obj) && !is.data.frame(gsea_obj)) {
+        ## Nested (GO_BP, GO_CC etc.) — combine
+        sub_dfs <- list()
+        for (sub_name in names(gsea_obj)) {
+          if (inherits(gsea_obj[[sub_name]], "gseaResult")) {
+            sub_dfs[[sub_name]] <- as.data.frame(gsea_obj[[sub_name]]@result)
+          }
+        }
+        if (length(sub_dfs) == 0) next
+        gsea_df <- dplyr::bind_rows(sub_dfs) %>% dplyr::distinct(Description, .keep_all = TRUE)
+      } else {
+        next
+      }
+
+      n_test <- nrow(gsea_df)
+      n_sig <- sum(gsea_df$p.adjust < 0.05, na.rm = TRUE)
+      n_pos <- sum(gsea_df$p.adjust < 0.05 & gsea_df$NES > 0, na.rm = TRUE)
+      n_neg <- sum(gsea_df$p.adjust < 0.05 & gsea_df$NES < 0, na.rm = TRUE)
+
+      gsea_overview <- rbind(gsea_overview, data.frame(
+        database = db_name, modality = mod_name, comparison = age_name,
+        n_tested = n_test, n_significant = n_sig,
+        n_positive_NES = n_pos, n_negative_NES = n_neg,
+        stringsAsFactors = FALSE
+      ))
+
+      cat(sprintf("  %-12s %-15s %-6s: %4d tested, %3d sig (↑%d ↓%d)\n",
+                  db_name, mod_name, age_name, n_test, n_sig, n_pos, n_neg))
+    }
+  }
+}
+
+## ---- Build summary table for manuscript ----
+omics_overview <- data.frame(
+  Measure = c(
+    "RNA-seq genes tested",
+    "RNA-seq genes with annotation",
+    "DEGs at 4yo (FDR < 0.05)",
+    "DEGs at 8yo (FDR < 0.05)",
+    "Proteins quantified",
+    "Proteins with annotation",
+    "DAPs at 4yo (FDR < 0.05)",
+    "DAPs at 7-8yo (FDR < 0.05)",
+    "DAPs at 4yo (nominal p < 0.05)",
+    "DAPs at 7-8yo (nominal p < 0.05)"
+  ),
+  Count = c(
+    n_tested_rna, n_annotated_rna,
+    n_degs_4yo, n_degs_8yo,
+    n_proteins_total, n_proteins_annotated,
+    n_daps_4yo, n_daps_old,
+    n_nominal_4yo, n_nominal_old
+  ),
+  stringsAsFactors = FALSE
+)
+
+cat("\n=== MANUSCRIPT TEXT NUMBERS ===\n")
+cat(sprintf("RNA-seq: %d genes tested, %d annotated (%.0f%%)\n",
+            n_tested_rna, n_annotated_rna,
+            100 * n_annotated_rna / n_tested_rna))
+cat(sprintf("Proteomics: %d proteins quantified, %d annotated (%.0f%%)\n",
+            n_proteins_total, n_proteins_annotated,
+            100 * n_proteins_annotated / n_proteins_total))
+```

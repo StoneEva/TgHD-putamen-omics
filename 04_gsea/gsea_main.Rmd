@@ -1,0 +1,945 @@
+---
+title: "gsea_main"
+output: html_document
+---
+
+# Overview
+
+Unified GSEA for every comparison of the three datasets.
+
+Inputs. The four RNA-seq DE objects (`results_{4yo,8yo,wt_aging,tg_progression}_annotated.rds`,
+written by 01_rnaseq_DE/rnaseq_DE.Rmd), the five normall and three age-normalized proteomics
+DE objects plus `prot_protein_annotation.rds` (02_proteomics_DE/proteomics_DE.Rmd), and the
+curated marker gene sets (03_markers/markers_to_GSEA_lists.Rmd).
+
+Steps. Ranked lists from DESeq2 `stat` (RNA-seq) and limma `t` (proteomics), pig to human
+ortholog conversion through Ensembl BioMart, then GSEA on the custom markers (pig symbols),
+GO BP and CC (pig and human), KEGG (pig and human), Reactome (human), Hallmark and
+WikiPathways (human).
+
+Every GSEA call runs once with `pvalueCutoff = 1`, so every tested gene set is returned. From
+that single result two families of objects are written to
+`prot_RNA_multiomics_final/saved_objects/gsea_results/`. The `_ALL` files hold every tested
+set (read by the supplementary tables script). The files without the suffix hold the rows
+that pass `pvalue <= 0.05 & p.adjust <= 0.05`, which is the filter clusterProfiler applies
+internally when `pvalueCutoff = 0.05`, so they are the objects the figure scripts read. Both
+families come from one computation with one seed.
+
+A full run takes a long time (BioMart, the KEGG download and 12 x 10 GSEA calls). There is no
+cache flag. The saved objects are the cache, every run recomputes everything.
+
+Seeds. `set.seed(42)` is called immediately before every GSEA call, so the fgsea permutation
+p-values are reproducible from run to run for the same inputs and package versions. The
+`seed` argument of the clusterProfiler functions is left at its default (FALSE).
+
+```{r setup, warning = TRUE, message = TRUE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE)
+
+## Shared configuration. Finds the project root and defines every folder.
+.config <- c("config.R", "../config.R", "../../config.R", "scripts_public/config.R")
+.config <- .config[file.exists(.config)][1]
+if (is.na(.config)) stop("config.R not found. Run from the project root or from scripts_public/.")
+source(.config)
+
+library(clusterProfiler)
+library(DOSE)
+library(ReactomePA)
+library(biomaRt)
+library(org.Ss.eg.db)
+library(org.Hs.eg.db)
+library(msigdbr)
+library(dplyr)
+
+# Ensembl release used for the pig to human ortholog table, the same release the gene
+# annotation was built against (116, June 2026). NA would take the current release at
+# run time.
+ENSEMBL_RELEASE <- 116
+
+# The KEGG REST download inside the KEGG chunk needs more than the default 60 s.
+options(timeout = 600)
+
+path_ranked <- file.path(MULTIOMICS_DIR, "saved_objects", "ranked_lists")
+path_gsea   <- GSEA_DIR
+dir.create(path_ranked, recursive = TRUE, showWarnings = FALSE)
+dir.create(path_gsea, recursive = TRUE, showWarnings = FALSE)
+
+# A ranked list under 100 genes is a data problem, not a case to skip.
+stop_if_short <- function(ranked_list, comparison_name) {
+  if (is.null(ranked_list) || length(ranked_list) < 100) {
+    stop("Ranked list ", comparison_name, " has ", length(ranked_list),
+         " genes (fewer than 100). Check the DE input.")
+  }
+  invisible(TRUE)
+}
+
+# Reproduces the former pvalueCutoff = 0.05 run from the single pvalueCutoff = 1 run.
+# clusterProfiler computes p.adjust over every tested set, drops rows with an NA
+# p-value, and then keeps the rows with pvalue <= pvalueCutoff and
+# p.adjust <= pvalueCutoff. The sort by p-value is applied to the full table and a
+# subset keeps its relative order, so applying the same two conditions to the full
+# result table gives the table the 0.05 run returned, in the same order. The
+# significant-only files and the _ALL files therefore come from ONE computation with
+# one seed. The params slot records the cutoff the object represents.
+keep_significant <- function(x, cutoff = 0.05) {
+  if (!methods::is(x, "gseaResult")) {
+    stop("keep_significant() expects a gseaResult, got ", class(x)[1])
+  }
+  res  <- x@result
+  keep <- !is.na(res$pvalue) & res$pvalue <= cutoff &
+          !is.na(res$p.adjust) & res$p.adjust <= cutoff
+  res  <- res[keep, , drop = FALSE]
+  # A run with no set at the cutoff returns the table before the leading-edge
+  # columns are added, so an empty derived table drops them too.
+  if (nrow(res) == 0) {
+    res <- res[, setdiff(names(res), c("rank", "leading_edge", "core_enrichment")), drop = FALSE]
+  }
+  x@result <- res
+  x@params$pvalueCutoff <- cutoff
+  x
+}
+
+# Applies keep_significant() to every gseaResult inside a nested result list and
+# keeps the list structure and names.
+keep_significant_nested <- function(x, cutoff = 0.05) {
+  if (methods::is(x, "gseaResult")) return(keep_significant(x, cutoff))
+  if (is.list(x)) return(lapply(x, keep_significant_nested, cutoff = cutoff))
+  stop("Unexpected element of class ", class(x)[1], " in a GSEA result list")
+}
+
+# Gene-set tables that come from a live query (KEGG REST, msigdbr) are read through
+# get_or_download() from config.R: the shipped tables in GENESETS_DIR first, then a
+# download saved in SAVED_OBJECTS, and a live fetch only when neither exists. The
+# README records the dates.
+```
+
+# 1. Load the DE results and the marker sets
+
+```{r load_inputs}
+# ---- 1. Load inputs ----
+rna_producer  <- "01_rnaseq_DE/rnaseq_DE.Rmd"
+prot_producer <- "02_proteomics_DE/proteomics_DE.Rmd"
+
+rnaseq_de <- list(
+  `4yo`          = read_required(file.path(SAVED_OBJECTS, "results_4yo_annotated.rds"), producer = rna_producer),
+  `8yo`          = read_required(file.path(SAVED_OBJECTS, "results_8yo_annotated.rds"), producer = rna_producer),
+  wt_aging       = read_required(file.path(SAVED_OBJECTS, "results_wt_aging_annotated.rds"), producer = rna_producer),
+  tg_progression = read_required(file.path(SAVED_OBJECTS, "results_tg_progression_annotated.rds"), producer = rna_producer)
+)
+
+prot_normall_de <- list(
+  `4yo`          = read_required(file.path(SAVED_OBJECTS, "prot_4yo_results_normall.rds"), producer = prot_producer),
+  `8yo`          = read_required(file.path(SAVED_OBJECTS, "prot_8yo_results_normall.rds"), producer = prot_producer),
+  old            = read_required(file.path(SAVED_OBJECTS, "prot_old_results_normall.rds"), producer = prot_producer),
+  wt_aging       = read_required(file.path(SAVED_OBJECTS, "prot_wt_aging_normall.rds"), producer = prot_producer),
+  tg_progression = read_required(file.path(SAVED_OBJECTS, "prot_tg_progression_normall.rds"), producer = prot_producer)
+)
+
+prot_agenorm_de <- list(
+  `4yo` = read_required(file.path(SAVED_OBJECTS, "prot_4yo_results_age_normalized.rds"), producer = prot_producer),
+  `8yo` = read_required(file.path(SAVED_OBJECTS, "prot_8yo_results_age_normalized.rds"), producer = prot_producer),
+  old   = read_required(file.path(SAVED_OBJECTS, "prot_old_results_age_normalized.rds"), producer = prot_producer)
+)
+
+prot_annotation <- read_required(file.path(SAVED_OBJECTS, "prot_protein_annotation.rds"), producer = prot_producer)
+
+custom_markers <- read_required(MARKER_SETS_RDS, producer = "03_markers/markers_to_GSEA_lists.Rmd")
+
+loaded <- rbind(
+  data.frame(object = paste0("rnaseq_", names(rnaseq_de)),             n_rows = sapply(rnaseq_de, nrow)),
+  data.frame(object = paste0("prot_normall_", names(prot_normall_de)), n_rows = sapply(prot_normall_de, nrow)),
+  data.frame(object = paste0("prot_agenorm_", names(prot_agenorm_de)), n_rows = sapply(prot_agenorm_de, nrow)),
+  data.frame(object = "prot_annotation",                               n_rows = nrow(prot_annotation))
+)
+rownames(loaded) <- NULL
+print(loaded)
+message("Custom marker sets: ", length(custom_markers))
+```
+
+# 2. Ranked gene lists
+
+```{r ranked_lists}
+# ---- 2. Ranked lists ----
+# RNA-seq ranks on the DESeq2 Wald statistic. Duplicate symbols keep the row with the
+# largest |stat|.
+create_ranked_list_rnaseq <- function(results, comparison_name, ranking_metric = "stat") {
+
+  results_df <- as.data.frame(results)
+  gene_col <- "gene_symbol"
+  stopifnot(gene_col %in% colnames(results_df), ranking_metric %in% colnames(results_df))
+
+  # Filter valid gene symbols
+  results_filtered <- results_df %>%
+    dplyr::filter(!is.na(.data[[gene_col]]),
+                  .data[[gene_col]] != "",
+                  .data[[gene_col]] != "NA_symbol",
+                  nchar(trimws(.data[[gene_col]])) > 0)
+
+  # Clean gene symbols
+  results_filtered$gene_clean <- sapply(
+    strsplit(as.character(results_filtered[[gene_col]]), "[;,]"),
+    function(x) trimws(x[1])
+  )
+
+  results_filtered <- results_filtered %>%
+    dplyr::filter(!is.na(gene_clean), nchar(gene_clean) > 0)
+
+  results_filtered$rank_score <- results_filtered[[ranking_metric]]
+
+  # Remove NAs/Inf
+  results_filtered <- results_filtered %>%
+    dplyr::filter(!is.na(rank_score), is.finite(rank_score))
+
+  # Handle duplicates - keep highest absolute rank. Report how many collapse.
+  n_before_rna <- nrow(results_filtered)
+  dup_tab_rna  <- table(results_filtered$gene_clean)
+  n_dupgenes_rna <- sum(dup_tab_rna > 1)
+  results_filtered <- results_filtered %>%
+    dplyr::arrange(gene_clean, desc(abs(rank_score))) %>%
+    dplyr::distinct(gene_clean, .keep_all = TRUE) %>%
+    dplyr::arrange(desc(rank_score))
+
+  # Create named vector
+  gene_list <- setNames(results_filtered$rank_score, results_filtered$gene_clean)
+  gene_list <- gene_list[names(gene_list) != "" & !is.na(names(gene_list))]
+
+  message(sprintf("%s: %d genes, %d duplicate rows collapsed across %d symbols, range [%.2f, %.2f]",
+                  comparison_name, length(gene_list), n_before_rna - nrow(results_filtered),
+                  n_dupgenes_rna, min(gene_list), max(gene_list)))
+
+  return(gene_list)
+}
+
+# Proteomics ranks on the limma moderated t. The gene symbol comes from the DE table
+# when it is populated, otherwise from the protein annotation by protein_id.
+# Duplicate symbols come from the DE engine expanding multi-accession protein
+# groups, so one gene can carry more than one protein-level score. The row with the
+# largest |t| is kept.
+create_ranked_list_prot <- function(results, annotation, comparison_name, ranking_metric = "t") {
+
+  results_df <- as.data.frame(results)
+
+  # Check if gene_symbol already exists
+  if (!"gene_symbol" %in% colnames(results_df) ||
+      sum(!is.na(results_df$gene_symbol) & results_df$gene_symbol != "") < 100) {
+
+    # Need to merge with annotation
+    if (!is.null(annotation) && "protein_id" %in% colnames(results_df)) {
+      results_df <- merge(results_df, annotation[, c("protein_id", "gene_symbol")],
+                          by = "protein_id", all.x = TRUE, suffixes = c("_old", ""))
+    }
+  }
+
+  gene_col <- "gene_symbol"
+  stopifnot(gene_col %in% colnames(results_df), ranking_metric %in% colnames(results_df))
+
+  # Filter valid gene symbols
+  results_filtered <- results_df %>%
+    dplyr::filter(!is.na(.data[[gene_col]]),
+                  .data[[gene_col]] != "",
+                  .data[[gene_col]] != "NA",
+                  nchar(trimws(.data[[gene_col]])) > 0)
+
+  # Clean gene symbols
+  results_filtered$gene_clean <- sapply(
+    strsplit(as.character(results_filtered[[gene_col]]), "[;,]"),
+    function(x) trimws(x[1])
+  )
+
+  results_filtered <- results_filtered %>%
+    dplyr::filter(!is.na(gene_clean), nchar(gene_clean) > 0)
+
+  results_filtered$rank_score <- results_filtered[[ranking_metric]]
+
+  # Remove NAs/Inf
+  results_filtered <- results_filtered %>%
+    dplyr::filter(!is.na(rank_score), is.finite(rank_score))
+
+  # Handle duplicates - keep highest absolute rank. Report how many collapse.
+  n_before_prot <- nrow(results_filtered)
+  dup_tab_prot  <- table(results_filtered$gene_clean)
+  n_dupgenes_prot <- sum(dup_tab_prot > 1)
+  results_filtered <- results_filtered %>%
+    dplyr::arrange(gene_clean, desc(abs(rank_score))) %>%
+    dplyr::distinct(gene_clean, .keep_all = TRUE) %>%
+    dplyr::arrange(desc(rank_score))
+
+  # Create named vector
+  gene_list <- setNames(results_filtered$rank_score, results_filtered$gene_clean)
+  gene_list <- gene_list[names(gene_list) != "" & !is.na(names(gene_list))]
+
+  message(sprintf("%s: %d genes, %d duplicate rows collapsed across %d symbols, range [%.2f, %.2f]",
+                  comparison_name, length(gene_list), n_before_prot - nrow(results_filtered),
+                  n_dupgenes_prot, min(gene_list), max(gene_list)))
+
+  return(gene_list)
+}
+
+ranked_lists <- list(
+  rnaseq = list(),
+  prot_normall = list(),
+  prot_agenorm = list()
+)
+
+for (comparison in names(rnaseq_de)) {
+  ranked_lists$rnaseq[[comparison]] <- create_ranked_list_rnaseq(
+    rnaseq_de[[comparison]],
+    paste0("rnaseq_", comparison)
+  )
+}
+
+for (comparison in names(prot_normall_de)) {
+  ranked_lists$prot_normall[[comparison]] <- create_ranked_list_prot(
+    prot_normall_de[[comparison]],
+    prot_annotation,
+    paste0("prot_normall_", comparison)
+  )
+}
+
+for (comparison in names(prot_agenorm_de)) {
+  ranked_lists$prot_agenorm[[comparison]] <- create_ranked_list_prot(
+    prot_agenorm_de[[comparison]],
+    prot_annotation,
+    paste0("prot_agenorm_", comparison)
+  )
+}
+
+# Save individual lists and the combined object
+for (dataset in names(ranked_lists)) {
+  for (comparison in names(ranked_lists[[dataset]])) {
+    filename <- paste0("ranked_", dataset, "_", comparison, ".rds")
+    saveRDS(ranked_lists[[dataset]][[comparison]], file.path(path_ranked, filename))
+  }
+}
+saveRDS(ranked_lists, file.path(path_ranked, "all_ranked_lists.rds"))
+
+summary_df <- data.frame(
+  Dataset = character(),
+  Comparison = character(),
+  N_genes = integer(),
+  stringsAsFactors = FALSE
+)
+
+for (dataset in names(ranked_lists)) {
+  for (comparison in names(ranked_lists[[dataset]])) {
+    summary_df <- rbind(summary_df, data.frame(
+      Dataset = dataset,
+      Comparison = comparison,
+      N_genes = length(ranked_lists[[dataset]][[comparison]]),
+      stringsAsFactors = FALSE
+    ))
+  }
+}
+
+print(summary_df)
+message("Wrote ", nrow(summary_df), " ranked lists and all_ranked_lists.rds to ", path_ranked)
+```
+
+# 3. Human orthologs
+
+```{r human_orthologs}
+# ---- 3. Human orthologs ----
+# One BioMart connection, reused for every list. BioMart failures are often
+# transient, so the connection and each query are retried up to three times before
+# the chunk stops. The release is pinned through ENSEMBL_RELEASE (setup chunk) once
+# it is filled in. With NA the current release is used, as in the original run.
+.mart_args <- list(biomart = "ensembl", dataset = "sscrofa_gene_ensembl")
+if (!is.na(ENSEMBL_RELEASE)) .mart_args$version <- ENSEMBL_RELEASE
+
+pig_mart <- NULL
+for (attempt in 1:3) {
+  pig_mart <- tryCatch(
+    do.call(biomaRt::useEnsembl, .mart_args),
+    error = function(e) { message("useEnsembl attempt ", attempt, " failed: ", conditionMessage(e)); NULL }
+  )
+  if (!is.null(pig_mart)) break
+  Sys.sleep(10)
+}
+if (is.null(pig_mart)) stop("Could not connect to Ensembl BioMart after 3 attempts. Re-run when the connection is back.")
+
+# Converts one pig ranked list to human symbols. For a pig gene with several human
+# orthologs the first row BioMart returns is kept, so that choice is not guaranteed
+# to be stable across Ensembl releases. Human symbols reached by several pig genes
+# are collapsed to the mean rank.
+convert_to_human <- function(pig_ranked_list, comparison_name, mart, max_tries = 3) {
+
+  stop_if_short(pig_ranked_list, comparison_name)
+
+  pig_genes <- names(pig_ranked_list)
+
+  orthologs <- NULL
+  for (attempt in seq_len(max_tries)) {
+    orthologs <- tryCatch(
+      getBM(
+        attributes = c("external_gene_name", "hsapiens_homolog_associated_gene_name"),
+        filters    = "external_gene_name",
+        values     = pig_genes,
+        mart       = mart
+      ),
+      error = function(e) { message("getBM attempt ", attempt, " for ", comparison_name, " failed: ", conditionMessage(e)); NULL }
+    )
+    if (!is.null(orthologs) && nrow(orthologs) > 0) break
+    Sys.sleep(5)
+  }
+
+  if (is.null(orthologs) || nrow(orthologs) == 0) {
+    stop("All ", max_tries, " getBM attempts returned nothing for ", comparison_name,
+         ". Transient BioMart failures are common, re-run this chunk.")
+  }
+
+  # Clean up
+  orthologs <- orthologs[orthologs$hsapiens_homolog_associated_gene_name != "", ]
+  orthologs <- orthologs[!duplicated(orthologs$external_gene_name), ]
+
+  # Map pig ranks onto human symbols
+  human_list <- pig_ranked_list[orthologs$external_gene_name]
+  names(human_list) <- orthologs$hsapiens_homolog_associated_gene_name
+
+  # Collapse duplicate human genes by mean rank
+  if (any(duplicated(names(human_list)))) {
+    human_df <- data.frame(gene = names(human_list), rank = as.numeric(human_list))
+    human_df <- aggregate(rank ~ gene, data = human_df, FUN = mean)
+    human_list <- setNames(human_df$rank, human_df$gene)
+  }
+
+  human_list <- sort(human_list, decreasing = TRUE)
+
+  return(human_list)
+}
+
+ranked_lists_human <- list(rnaseq = list(), prot_normall = list(), prot_agenorm = list())
+coverage_rows <- list()
+
+for (dataset in c("rnaseq", "prot_normall", "prot_agenorm")) {
+  for (comparison in names(ranked_lists[[dataset]])) {
+    hv <- convert_to_human(
+      ranked_lists[[dataset]][[comparison]],
+      paste0(dataset, "_", comparison),
+      pig_mart
+    )
+    if (length(hv) == 0) stop("Human conversion returned an empty list for ", dataset, "_", comparison)
+    ranked_lists_human[[dataset]][[comparison]] <- hv
+    coverage_rows[[length(coverage_rows) + 1]] <- data.frame(
+      list    = paste0(dataset, "_", comparison),
+      n_pig   = length(ranked_lists[[dataset]][[comparison]]),
+      n_human = length(hv),
+      coverage_pct = round(length(hv) / length(ranked_lists[[dataset]][[comparison]]) * 100, 1),
+      stringsAsFactors = FALSE
+    )
+  }
+}
+
+# Completeness check, never save a partial set
+expected <- unlist(lapply(names(ranked_lists),
+                          function(d) paste0(d, "_", names(ranked_lists[[d]]))))
+got      <- unlist(lapply(names(ranked_lists_human),
+                          function(d) paste0(d, "_", names(ranked_lists_human[[d]]))))
+missing  <- setdiff(expected, got)
+
+if (length(missing) > 0) {
+  stop("Human conversion incomplete. Missing: ", paste(missing, collapse = ", "),
+       ". Not saving all_ranked_lists_human.rds.")
+}
+
+# Restore each dataset's contrasts to the same order as the pig lists
+for (dataset in names(ranked_lists_human)) {
+  ranked_lists_human[[dataset]] <- ranked_lists_human[[dataset]][names(ranked_lists[[dataset]])]
+}
+
+for (dataset in names(ranked_lists_human)) {
+  for (comparison in names(ranked_lists_human[[dataset]])) {
+    filename <- paste0("ranked_human_", dataset, "_", comparison, ".rds")
+    saveRDS(ranked_lists_human[[dataset]][[comparison]], file.path(path_ranked, filename))
+  }
+}
+saveRDS(ranked_lists_human, file.path(path_ranked, "all_ranked_lists_human.rds"))
+
+print(do.call(rbind, coverage_rows))
+message("Wrote ", length(got), " human ranked lists and all_ranked_lists_human.rds to ", path_ranked)
+```
+
+# 4. GSEA on the custom marker sets
+
+```{r gsea_custom_markers}
+# ---- 4. Custom marker GSEA ----
+# The marker sets are pig symbols, so the pig ranked lists are used directly.
+# minGSSize is 5 here (10 for the pathway databases) because several marker sets
+# are small.
+gsea_custom <- list(
+  rnaseq = list(),
+  prot_normall = list(),
+  prot_agenorm = list()
+)
+
+run_custom_gsea <- function(ranked_list, gene_sets, comparison_name) {
+
+  stop_if_short(ranked_list, comparison_name)
+
+  set.seed(42)
+  result <- GSEA(
+    geneList = ranked_list,
+    TERM2GENE = data.frame(
+      term = rep(names(gene_sets), sapply(gene_sets, length)),
+      gene = unlist(gene_sets)
+    ),
+    pvalueCutoff = 1,  # Keep all for comparison
+    pAdjustMethod = "BH",
+    minGSSize = 5,
+    maxGSSize = 500,
+    by = "fgsea",
+    verbose = FALSE
+  )
+
+  return(result)
+}
+
+for (comparison in names(ranked_lists$rnaseq)) {
+  gsea_custom$rnaseq[[comparison]] <- run_custom_gsea(
+    ranked_lists$rnaseq[[comparison]],
+    custom_markers,
+    paste0("rnaseq_", comparison)
+  )
+}
+
+for (comparison in names(ranked_lists$prot_normall)) {
+  gsea_custom$prot_normall[[comparison]] <- run_custom_gsea(
+    ranked_lists$prot_normall[[comparison]],
+    custom_markers,
+    paste0("prot_normall_", comparison)
+  )
+}
+
+for (comparison in names(ranked_lists$prot_agenorm)) {
+  gsea_custom$prot_agenorm[[comparison]] <- run_custom_gsea(
+    ranked_lists$prot_agenorm[[comparison]],
+    custom_markers,
+    paste0("prot_agenorm_", comparison)
+  )
+}
+
+saveRDS(gsea_custom, file.path(path_gsea, "gsea_custom_all.rds"))
+message("Custom marker GSEA: ", length(custom_markers), " sets x ",
+        sum(lengths(gsea_custom)), " comparisons, wrote gsea_custom_all.rds")
+```
+
+# 5. GSEA on GO BP and CC, pig
+
+```{r gsea_go_pig}
+# ---- 5. GO pig ----
+gsea_go_pig_ALL <- list(
+  rnaseq = list(),
+  prot_normall = list(),
+  prot_agenorm = list()
+)
+
+run_go_gsea_pig <- function(ranked_list, comparison_name, ont = "BP") {
+
+  stop_if_short(ranked_list, comparison_name)
+
+  set.seed(42)
+  result <- gseGO(
+    geneList = ranked_list,
+    ont = ont,
+    OrgDb = org.Ss.eg.db,
+    keyType = "SYMBOL",
+    pvalueCutoff = 1,  # every tested set, the 0.05 objects are derived below
+    pAdjustMethod = "BH",
+    minGSSize = 10,
+    maxGSSize = 500,
+    by = "fgsea",
+    verbose = FALSE
+  )
+
+  return(result)
+}
+
+for (dataset in c("rnaseq", "prot_normall", "prot_agenorm")) {
+
+  gsea_go_pig_ALL[[dataset]] <- list()
+
+  for (comparison in names(ranked_lists[[dataset]])) {
+
+    gsea_go_pig_ALL[[dataset]][[comparison]] <- list()
+
+    gsea_go_pig_ALL[[dataset]][[comparison]]$GO_BP <- run_go_gsea_pig(
+      ranked_lists[[dataset]][[comparison]],
+      paste0(dataset, "_", comparison),
+      ont = "BP"
+    )
+
+    gsea_go_pig_ALL[[dataset]][[comparison]]$GO_CC <- run_go_gsea_pig(
+      ranked_lists[[dataset]][[comparison]],
+      paste0(dataset, "_", comparison),
+      ont = "CC"
+    )
+  }
+}
+
+gsea_go_pig <- keep_significant_nested(gsea_go_pig_ALL)
+
+saveRDS(gsea_go_pig_ALL, file.path(path_gsea, "gsea_GO_pig_all_ALL.rds"))
+saveRDS(gsea_go_pig,     file.path(path_gsea, "gsea_GO_pig_all.rds"))
+message("GO pig GSEA: ", sum(lengths(gsea_go_pig_ALL)), " comparisons x BP and CC, ",
+        "wrote gsea_GO_pig_all_ALL.rds and gsea_GO_pig_all.rds")
+```
+
+# 6. GSEA on GO BP and CC, human
+
+```{r gsea_go_human}
+# ---- 6. GO human ----
+gsea_go_human_ALL <- list(
+  rnaseq = list(),
+  prot_normall = list(),
+  prot_agenorm = list()
+)
+
+run_go_gsea_human <- function(ranked_list, comparison_name, ont = "BP") {
+
+  stop_if_short(ranked_list, comparison_name)
+
+  set.seed(42)
+  result <- gseGO(
+    geneList = ranked_list,
+    ont = ont,
+    OrgDb = org.Hs.eg.db,
+    keyType = "SYMBOL",
+    pvalueCutoff = 1,  # every tested set, the 0.05 objects are derived below
+    pAdjustMethod = "BH",
+    minGSSize = 10,
+    maxGSSize = 500,
+    by = "fgsea",
+    verbose = FALSE
+  )
+
+  return(result)
+}
+
+for (dataset in c("rnaseq", "prot_normall", "prot_agenorm")) {
+
+  gsea_go_human_ALL[[dataset]] <- list()
+
+  for (comparison in names(ranked_lists_human[[dataset]])) {
+
+    gsea_go_human_ALL[[dataset]][[comparison]] <- list()
+
+    gsea_go_human_ALL[[dataset]][[comparison]]$GO_BP <- run_go_gsea_human(
+      ranked_lists_human[[dataset]][[comparison]],
+      paste0(dataset, "_", comparison),
+      ont = "BP"
+    )
+
+    gsea_go_human_ALL[[dataset]][[comparison]]$GO_CC <- run_go_gsea_human(
+      ranked_lists_human[[dataset]][[comparison]],
+      paste0(dataset, "_", comparison),
+      ont = "CC"
+    )
+  }
+}
+
+gsea_go_human <- keep_significant_nested(gsea_go_human_ALL)
+
+saveRDS(gsea_go_human_ALL, file.path(path_gsea, "gsea_GO_human_all_ALL.rds"))
+saveRDS(gsea_go_human,     file.path(path_gsea, "gsea_GO_human_all.rds"))
+message("GO human GSEA: ", sum(lengths(gsea_go_human_ALL)), " comparisons x BP and CC, ",
+        "wrote gsea_GO_human_all_ALL.rds and gsea_GO_human_all.rds")
+```
+
+# 7. GSEA on KEGG, pig and human
+
+```{r gsea_kegg}
+# ---- 7. KEGG ----
+# The KEGG pathway membership comes from the KEGG REST service. It is fetched once
+# through get_or_download() (the same tables gseKEGG() downloads internally,
+# keyType ncbi-geneid), saved with its download date, and read from disk afterwards,
+# so a later run uses the same pathway release as the published one.
+kegg_ssc <- get_or_download("KEGG_ssc", function() {
+  clusterProfiler::download_KEGG("ssc", keggType = "KEGG", keyType = "ncbi-geneid")
+})
+kegg_hsa <- get_or_download("KEGG_hsa", function() {
+  clusterProfiler::download_KEGG("hsa", keggType = "KEGG", keyType = "ncbi-geneid")
+})
+
+gsea_kegg_pig_ALL   <- list(rnaseq = list(), prot_normall = list(), prot_agenorm = list())
+gsea_kegg_human_ALL <- list(rnaseq = list(), prot_normall = list(), prot_agenorm = list())
+
+# bitr() maps SYMBOL to ENTREZID one-to-many, so a symbol with several Entrez IDs
+# enters the ranked vector more than once with the same score. This is how the
+# published objects were built and is kept as it is.
+# GSEA() with the saved TERM2GENE and TERM2NAME tables runs the same internal engine
+# as gseKEGG() on the same gene-set table. gseKEGG() additionally stamps the
+# organism and set type on the object, which is done here by hand so the saved
+# objects keep the same slots.
+run_kegg_gsea <- function(ranked_list, comparison_name, organism = "ssc",
+                          org_db = org.Ss.eg.db, kegg_data = kegg_ssc) {
+
+  stop_if_short(ranked_list, comparison_name)
+
+  # Convert to Entrez IDs
+  entrez_map <- bitr(
+    names(ranked_list),
+    fromType = "SYMBOL",
+    toType = "ENTREZID",
+    OrgDb = org_db
+  )
+
+  ranked_entrez <- ranked_list[entrez_map$SYMBOL]
+  names(ranked_entrez) <- entrez_map$ENTREZID
+  ranked_entrez <- sort(ranked_entrez, decreasing = TRUE)
+
+  set.seed(42)
+  result <- GSEA(
+    geneList = ranked_entrez,
+    TERM2GENE = kegg_data$KEGGPATHID2EXTID,
+    TERM2NAME = kegg_data$KEGGPATHID2NAME,
+    pvalueCutoff = 1,  # every tested set, the 0.05 objects are derived below
+    pAdjustMethod = "BH",
+    minGSSize = 10,
+    maxGSSize = 500,
+    by = "fgsea"
+  )
+  result@organism <- organism
+  result@setType  <- "KEGG"
+
+  return(result)
+}
+
+for (dataset in c("rnaseq", "prot_normall", "prot_agenorm")) {
+  for (comparison in names(ranked_lists[[dataset]])) {
+    gsea_kegg_pig_ALL[[dataset]][[comparison]] <- run_kegg_gsea(
+      ranked_lists[[dataset]][[comparison]],
+      paste0(dataset, "_", comparison),
+      organism = "ssc",
+      org_db = org.Ss.eg.db,
+      kegg_data = kegg_ssc
+    )
+  }
+}
+
+for (dataset in c("rnaseq", "prot_normall", "prot_agenorm")) {
+  for (comparison in names(ranked_lists_human[[dataset]])) {
+    gsea_kegg_human_ALL[[dataset]][[comparison]] <- run_kegg_gsea(
+      ranked_lists_human[[dataset]][[comparison]],
+      paste0(dataset, "_", comparison),
+      organism = "hsa",
+      org_db = org.Hs.eg.db,
+      kegg_data = kegg_hsa
+    )
+  }
+}
+
+gsea_kegg_pig   <- keep_significant_nested(gsea_kegg_pig_ALL)
+gsea_kegg_human <- keep_significant_nested(gsea_kegg_human_ALL)
+
+saveRDS(gsea_kegg_pig_ALL,   file.path(path_gsea, "gsea_KEGG_pig_all_ALL.rds"))
+saveRDS(gsea_kegg_human_ALL, file.path(path_gsea, "gsea_KEGG_human_all_ALL.rds"))
+saveRDS(gsea_kegg_pig,       file.path(path_gsea, "gsea_KEGG_pig_all.rds"))
+saveRDS(gsea_kegg_human,     file.path(path_gsea, "gsea_KEGG_human_all.rds"))
+message("KEGG GSEA: ", sum(lengths(gsea_kegg_pig_ALL)), " pig and ",
+        sum(lengths(gsea_kegg_human_ALL)), " human comparisons, ",
+        "wrote gsea_KEGG_{pig,human}_all_ALL.rds and gsea_KEGG_{pig,human}_all.rds")
+```
+
+# 8. GSEA on Reactome, human
+
+```{r gsea_reactome}
+# ---- 8. Reactome ----
+gsea_reactome_ALL <- list(
+  rnaseq = list(),
+  prot_normall = list(),
+  prot_agenorm = list()
+)
+
+run_reactome_gsea <- function(ranked_list, comparison_name) {
+
+  stop_if_short(ranked_list, comparison_name)
+
+  # Convert to Entrez IDs
+  entrez_map <- bitr(
+    names(ranked_list),
+    fromType = "SYMBOL",
+    toType = "ENTREZID",
+    OrgDb = org.Hs.eg.db
+  )
+
+  ranked_entrez <- ranked_list[entrez_map$SYMBOL]
+  names(ranked_entrez) <- entrez_map$ENTREZID
+  ranked_entrez <- sort(ranked_entrez, decreasing = TRUE)
+
+  set.seed(42)
+  result <- gsePathway(
+    geneList = ranked_entrez,
+    organism = "human",
+    pvalueCutoff = 1,  # every tested set, the 0.05 objects are derived below
+    pAdjustMethod = "BH",
+    minGSSize = 10,
+    maxGSSize = 500,
+    by = "fgsea"
+  )
+
+  return(result)
+}
+
+for (dataset in c("rnaseq", "prot_normall", "prot_agenorm")) {
+  for (comparison in names(ranked_lists_human[[dataset]])) {
+    gsea_reactome_ALL[[dataset]][[comparison]] <- run_reactome_gsea(
+      ranked_lists_human[[dataset]][[comparison]],
+      paste0(dataset, "_", comparison)
+    )
+  }
+}
+
+gsea_reactome <- keep_significant_nested(gsea_reactome_ALL)
+
+saveRDS(gsea_reactome_ALL, file.path(path_gsea, "gsea_Reactome_human_all_ALL.rds"))
+saveRDS(gsea_reactome,     file.path(path_gsea, "gsea_Reactome_human_all.rds"))
+message("Reactome GSEA: ", sum(lengths(gsea_reactome_ALL)), " comparisons, ",
+        "wrote gsea_Reactome_human_all_ALL.rds and gsea_Reactome_human_all.rds")
+```
+
+# 9. GSEA on Hallmark and WikiPathways, human
+
+```{r gsea_hallmark_wikipathways}
+# ---- 9. Hallmark and WikiPathways ----
+# Both collections come from msigdbr. The tables are fetched once through
+# get_or_download() and read from disk afterwards, so the gene-set membership stays
+# the one of the published run. The same saved files are read by gsea_extended.Rmd.
+# These two databases exist only as _ALL objects, there was never a 0.05 version.
+hallmark_df <- get_or_download("msigdbr_hallmark", function() {
+  msigdbr(species = "Homo sapiens", category = "H")
+})
+hallmark_t2g <- hallmark_df %>%
+  dplyr::select(gs_name, gene_symbol) %>% dplyr::distinct()
+
+wikipathways_df <- get_or_download("msigdbr_wikipathways", function() {
+  msigdbr(species = "Homo sapiens", category = "C2", subcategory = "CP:WIKIPATHWAYS")
+})
+wikipathways_t2g <- wikipathways_df %>%
+  dplyr::select(gs_name, gene_symbol) %>% dplyr::distinct()
+
+run_msig_gsea <- function(ranked_list, comparison_name, t2g, label) {
+  stop_if_short(ranked_list, comparison_name)
+  set.seed(42)
+  res <- GSEA(geneList = sort(ranked_list, decreasing = TRUE),
+              TERM2GENE = t2g, pvalueCutoff = 1, pAdjustMethod = "BH",
+              minGSSize = 10, maxGSSize = 500, by = "fgsea")
+  res
+}
+
+gsea_hallmark_ALL <- list()
+gsea_wp_ALL <- list()
+for (dataset in c("rnaseq", "prot_normall", "prot_agenorm")) {
+  gsea_hallmark_ALL[[dataset]] <- list()
+  gsea_wp_ALL[[dataset]] <- list()
+  for (comparison in names(ranked_lists_human[[dataset]])) {
+    nm <- paste0(dataset, "_", comparison)
+    gsea_hallmark_ALL[[dataset]][[comparison]] <-
+      run_msig_gsea(ranked_lists_human[[dataset]][[comparison]], nm, hallmark_t2g, "Hallmark")
+    gsea_wp_ALL[[dataset]][[comparison]] <-
+      run_msig_gsea(ranked_lists_human[[dataset]][[comparison]], nm, wikipathways_t2g, "WikiPathways")
+  }
+}
+
+saveRDS(gsea_hallmark_ALL, file.path(path_gsea, "gsea_Hallmark_human_all_ALL.rds"))
+saveRDS(gsea_wp_ALL,       file.path(path_gsea, "gsea_WikiPathways_human_all_ALL.rds"))
+message("Hallmark and WikiPathways GSEA: ", sum(lengths(gsea_hallmark_ALL)), " comparisons each, ",
+        "wrote gsea_Hallmark_human_all_ALL.rds and gsea_WikiPathways_human_all_ALL.rds")
+```
+
+# 10. Summary table and the two master objects
+
+```{r summary_and_masters}
+# ---- 10. Summary and masters ----
+count_sig <- function(gsea_result, fdr_cutoff = 0.05) {
+  if (is.null(gsea_result) || nrow(gsea_result) == 0) return(0)
+  sum(as.data.frame(gsea_result)$p.adjust < fdr_cutoff, na.rm = TRUE)
+}
+
+summary_rows <- list()
+
+for (dataset in c("rnaseq", "prot_normall", "prot_agenorm")) {
+
+  comparisons <- names(ranked_lists[[dataset]])
+
+  for (comparison in comparisons) {
+
+    row <- data.frame(
+      Dataset = dataset,
+      Comparison = comparison,
+      N_genes = length(ranked_lists[[dataset]][[comparison]]),
+      N_genes_human = length(ranked_lists_human[[dataset]][[comparison]]),
+      Custom_sig = NA,
+      GO_BP_pig = NA,
+      GO_CC_pig = NA,
+      GO_BP_human = NA,
+      GO_CC_human = NA,
+      KEGG_pig = NA,
+      KEGG_human = NA,
+      Reactome = NA,
+      stringsAsFactors = FALSE
+    )
+
+    row$Custom_sig  <- count_sig(gsea_custom[[dataset]][[comparison]])
+    row$GO_BP_pig   <- count_sig(gsea_go_pig[[dataset]][[comparison]]$GO_BP)
+    row$GO_CC_pig   <- count_sig(gsea_go_pig[[dataset]][[comparison]]$GO_CC)
+    row$GO_BP_human <- count_sig(gsea_go_human[[dataset]][[comparison]]$GO_BP)
+    row$GO_CC_human <- count_sig(gsea_go_human[[dataset]][[comparison]]$GO_CC)
+    row$KEGG_pig    <- count_sig(gsea_kegg_pig[[dataset]][[comparison]])
+    row$KEGG_human  <- count_sig(gsea_kegg_human[[dataset]][[comparison]])
+    row$Reactome    <- count_sig(gsea_reactome[[dataset]][[comparison]])
+
+    summary_rows[[length(summary_rows) + 1]] <- row
+  }
+}
+
+gsea_summary <- do.call(rbind, summary_rows)
+
+message("Significant gene sets at FDR < 0.05 per comparison and database")
+print(gsea_summary)
+
+# Master of the significant-only objects, the one the figure scripts read.
+gsea_master <- list(
+  ranked_lists = ranked_lists,
+  ranked_lists_human = ranked_lists_human,
+  custom = gsea_custom,
+  go_pig = gsea_go_pig,
+  go_human = gsea_go_human,
+  kegg_pig = gsea_kegg_pig,
+  kegg_human = gsea_kegg_human,
+  reactome = gsea_reactome,
+  summary = gsea_summary,
+  custom_markers = custom_markers,
+  run_date = Sys.time()
+)
+
+saveRDS(gsea_master, file.path(path_gsea, "GSEA_master_results.rds"))
+
+# Master of every tested set, the one the supplementary tables read. The custom slot
+# is the same object in both masters because GSEA() on the markers already ran with
+# pvalueCutoff = 1.
+gsea_master_ALL <- list(
+  custom    = gsea_custom,
+  go_pig    = gsea_go_pig_ALL,
+  go_human  = gsea_go_human_ALL,
+  kegg_pig  = gsea_kegg_pig_ALL,
+  kegg_human= gsea_kegg_human_ALL,
+  reactome  = gsea_reactome_ALL,
+  hallmark     = gsea_hallmark_ALL,
+  wikipathways = gsea_wp_ALL,
+  cutoffs   = list(pvalueCutoff = 1, pAdjustMethod = "BH",
+                   minGSSize = 10, maxGSSize = 500),
+  note      = paste("Every tested gene set. Companion to GSEA_master_results.rds,",
+                    "which holds the rows with pvalue <= 0.05 and p.adjust <= 0.05",
+                    "of the same single run (same ranked lists, same seed).",
+                    "The custom slot is identical in both because GSEA() on the",
+                    "markers ran with pvalueCutoff = 1."),
+  run_date  = Sys.time()
+)
+saveRDS(gsea_master_ALL, file.path(path_gsea, "GSEA_master_results_ALL.rds"))
+
+message("Wrote GSEA_master_results.rds and GSEA_master_results_ALL.rds to ", path_gsea)
+```
+
+# 11. Session info
+
+```{r session_info}
+sessionInfo()
+```

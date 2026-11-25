@@ -1,0 +1,100 @@
+---
+title: "gsea_main_exploratory"
+output: html_document
+---
+
+Exploratory console display parked from gsea_main.Rmd. Nothing downstream reads anything
+produced here, it only prints the significant custom-marker results and the reactive-gliosis
+sets per comparison.
+
+```{r setup, warning = TRUE, message = TRUE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE)
+
+## Shared configuration. Finds the project root and defines every folder.
+.config <- c("config.R", "../config.R", "../../config.R", "scripts_public/config.R")
+.config <- .config[file.exists(.config)][1]
+if (is.na(.config)) stop("config.R not found. Run from the project root or from scripts_public/.")
+source(.config)
+
+library(clusterProfiler)
+library(dplyr)
+
+gsea_custom <- read_required(file.path(GSEA_DIR, "gsea_custom_all.rds"), producer = "04_gsea/gsea_main.Rmd")
+```
+
+# 1. Significant custom-marker results per comparison
+
+```{r custom_markers_significant}
+# =============================================================================
+# FULL DISPLAY: ALL SIGNIFICANT GSEA RESULTS
+# =============================================================================
+
+cat("=============================================================================\n")
+cat("ALL SIGNIFICANT RESULTS (padj < 0.05) - FULL LIST\n")
+cat("=============================================================================\n\n")
+
+for (dataset in names(gsea_custom)) {
+  cat(rep("=", 70), "\n", sep = "")
+  cat(toupper(dataset), "\n")
+  cat(rep("=", 70), "\n\n")
+
+  for (comp in names(gsea_custom[[dataset]])) {
+    result <- gsea_custom[[dataset]][[comp]]
+    if (!is.null(result) && nrow(result@result) > 0) {
+      sig <- result@result %>%
+        filter(p.adjust < 0.05) %>%
+        arrange(p.adjust)
+
+      if (nrow(sig) > 0) {
+        cat("--- ", comp, " (", nrow(sig), " significant) ---\n\n", sep = "")
+
+        for (i in 1:nrow(sig)) {
+          direction <- ifelse(sig$NES[i] > 0, "↑", "↓")
+          cat(sprintf("  %s %-45s NES=%6.2f padj=%.4f\n",
+                      direction, sig$ID[i], sig$NES[i], sig$p.adjust[i]))
+        }
+        cat("\n")
+      } else {
+        cat("--- ", comp, " (0 significant) ---\n\n", sep = "")
+      }
+    }
+  }
+}
+
+# =============================================================================
+# REACTIVE GLIOSIS FOCUS
+# =============================================================================
+
+cat(rep("=", 70), "\n", sep = "")
+cat("REACTIVE GLIOSIS MARKERS - ALL COMPARISONS\n")
+cat(rep("=", 70), "\n\n")
+
+reactive_pattern <- "Pan_Reactive|A1_Neurotoxic|A2_Neuroprotective|M1_Proinflam|M2_Antiinflam|Homeostatic"
+
+for (dataset in names(gsea_custom)) {
+  cat(toupper(dataset), ":\n")
+
+  for (comp in names(gsea_custom[[dataset]])) {
+    result <- gsea_custom[[dataset]][[comp]]
+    if (!is.null(result) && nrow(result@result) > 0) {
+      reactive <- result@result %>%
+        filter(grepl(reactive_pattern, ID)) %>%
+        arrange(p.adjust)
+
+      if (nrow(reactive) > 0) {
+        cat("\n  ", comp, ":\n", sep = "")
+        for (i in 1:nrow(reactive)) {
+          direction <- ifelse(reactive$NES[i] > 0, "↑", "↓")
+          sig_mark <- ifelse(reactive$p.adjust[i] < 0.05, "*", " ")
+          cat(sprintf("    %s%s %-42s NES=%6.2f padj=%.4f\n",
+                      sig_mark, direction, reactive$ID[i],
+                      reactive$NES[i], reactive$p.adjust[i]))
+        }
+      }
+    }
+  }
+  cat("\n")
+}
+
+cat("* = significant (padj < 0.05)\n")
+```

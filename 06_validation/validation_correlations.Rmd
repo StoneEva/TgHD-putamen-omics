@@ -1,0 +1,920 @@
+---
+title: "Validation: qPCR and RNA-protein correlations"
+output: html_document
+---
+
+```{r setup}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE)
+
+## Shared configuration. Finds the project root and defines every folder.
+.config <- c("config.R", "../config.R", "../../config.R", "scripts_public/config.R")
+.config <- .config[file.exists(.config)][1]
+if (is.na(.config)) stop("config.R not found. Run from the project root or from scripts_public/.")
+source(.config)
+
+suppressPackageStartupMessages({
+  library(DESeq2)
+  library(dplyr)
+  library(tibble)
+  library(readr)
+})
+```
+
+# 1. Purpose
+
+This script computes every validation statistic of the manuscript.
+
+1. qPCR vs RNA-seq, group-level log2 fold change at 8 years, the same animals
+   as the RNA-seq cohort (Supplementary Fig. S4A).
+2. qPCR vs RNA-seq, an independent 7-year-old cohort against the 8-year RNA-seq
+   fold changes (Supplementary Fig. S4B).
+3. RNA vs protein gene-level log2 fold change correlation.
+4. RNA vs protein sample-level expression correlation in the 12 animals with
+   both data types.
+5. RNA vs protein pathway-level NES correlation (Supplementary Fig. S4C), human
+   ortholog databases only. The manuscript reports the correlation over every
+   pathway tested in both datasets, with the sign concordance of the
+   significant-in-both set beside it (`combined_all`). The significant-only
+   selection is kept as `combined_human`.
+
+Inputs.
+
+* RNA-seq: `saved_objects/results_8yo_annotated.rds`, `dds_all.rds`,
+  `gene_lookup.rds` (01_rnaseq_DE).
+* Proteomics: `saved_objects/prot_old_results_age_normalized.rds`,
+  `prot_log2_filtered_age_normalized.rds`, `prot_protein_annotation.rds`,
+  `metadata_proteomics_complete.rds` (02_proteomics_DE).
+* GSEA: `prot_RNA_multiomics_final/saved_objects/gsea_results/GSEA_master_results.rds`
+  (significant pathways) and `GSEA_master_results_ALL.rds` (every tested
+  pathway), both from 04_gsea.
+* qPCR exports, raw: `sources/240830_meansnoNA.csv` (8 years) and
+  `2412_12pigs_7yo/250124_7yo_rawdata_prelim.csv` (7 years, final data despite
+  the file name).
+
+Outputs. Five objects in `saved_objects/` (`qpcr_validation_results.rds`,
+`qpcr_7yo_validation_results.rds`, `rna_prot_genelevel_correlation.rds`,
+`rna_prot_samplelevel_correlation.rds`, `rna_prot_pathway_nes_correlation.rds`)
+and eight CSV files in `results/` that the supplementary tables script reads for
+Table S11.
+
+# 2. Load inputs
+
+```{r load_inputs}
+RNASEQ_PRODUCER <- "01_rnaseq_DE/rnaseq_DE.Rmd"
+PROT_PRODUCER   <- "02_proteomics_DE/proteomics_DE.Rmd"
+
+## ---- RNA-seq ----
+results_8yo <- read_required(file.path(SAVED_OBJECTS, "results_8yo_annotated.rds"), producer = RNASEQ_PRODUCER)
+dds_all     <- read_required(file.path(SAVED_OBJECTS, "dds_all.rds"),               producer = RNASEQ_PRODUCER)
+gene_lookup <- read_required(file.path(SAVED_OBJECTS, "gene_lookup.rds"),           producer = RNASEQ_PRODUCER)
+
+## ---- Proteomics (age-normalized run) ----
+prot_res_old    <- read_required(file.path(SAVED_OBJECTS, "prot_old_results_age_normalized.rds"), producer = PROT_PRODUCER)
+prot_log2       <- read_required(file.path(SAVED_OBJECTS, "prot_log2_filtered_age_normalized.rds"), producer = PROT_PRODUCER)
+# prot_protein_annotation.rds describes the age_normalized matrix loaded above
+prot_annotation <- read_required(file.path(SAVED_OBJECTS, "prot_protein_annotation.rds"),   producer = PROT_PRODUCER)
+prot_metadata   <- read_required(file.path(SAVED_OBJECTS, "metadata_proteomics_complete.rds"), producer = PROT_PRODUCER)
+
+## ---- GSEA ----
+## GSEA_master_results.rds holds the significant rows only (pvalueCutoff = 0.05),
+## GSEA_master_results_ALL.rds every tested pathway. If the GSEA stage writes one
+## master holding every tested pathway, point both reads at it: the explicit
+## p.adjust filter in the NES chunk reproduces the significant set.
+gsea_master <- read_required(file.path(GSEA_DIR, "GSEA_master_results.rds"), producer = "04_gsea/gsea_main.Rmd")
+all_master_path <- file.path(GSEA_DIR, "GSEA_master_results_ALL.rds")
+gsea_master_all <- read_required(all_master_path, producer = "04_gsea/gsea_main.Rmd")
+
+HUMAN_NES_DBS <- c("kegg_human", "go_human", "reactome")
+absent_dbs <- setdiff(HUMAN_NES_DBS, names(gsea_master_all))
+if (length(absent_dbs) > 0) stop("GSEA_master_results_ALL.rds lacks database(s): ",
+                                 paste(absent_dbs, collapse = ", "))
+
+message(sprintf("RNA-seq 8yo: %d genes. Proteomics old: %d proteins, log2 matrix %d x %d. GSEA master: %s. ALL master: %s",
+                nrow(results_8yo), nrow(prot_res_old), nrow(prot_log2), ncol(prot_log2),
+                paste(names(gsea_master), collapse = ", "), paste(names(gsea_master_all), collapse = ", ")))
+
+## ---- Sample mapping (pig id to RNA-seq sample name) ----
+sample_map <- tibble(
+  pig_id       = c("L428",      "L429",      "L570",      "L572",      "L574",      "L496",
+                    "T131",      "T132",      "T134",      "T136",      "T158",      "T166"),
+  rnaseq_id    = c("X8yo_wt_1", "X8yo_tg_1", "X8yo_wt_2", "X8yo_tg_2", "X8yo_tg_3", "X8yo_wt_3",
+                    "X4yo_tg_1", "X4yo_wt_1", "X4yo_tg_2", "X4yo_wt_2", "X4yo_wt_3", "X4yo_tg_3"),
+  genotype     = c("wt", "tg", "wt", "tg", "tg", "wt",
+                    "tg", "wt", "tg", "wt", "wt", "tg"),
+  age_group    = c(rep("8yo", 6), rep("4yo", 6))
+)
+
+# The mapping is typed by hand. The genotype is checked against the proteomics
+# metadata and the age against the RNA-seq sample name, so a transposition
+# cannot pass silently into the per-animal correlations or Table S11.
+missing_pigs <- setdiff(sample_map$pig_id, prot_metadata$sample_id)
+if (length(missing_pigs)) {
+  stop("Animals of sample_map missing from the proteomics metadata: ", paste(missing_pigs, collapse = ", "))
+}
+meta_rows <- prot_metadata[match(sample_map$pig_id, prot_metadata$sample_id), ]
+stopifnot(identical(as.character(meta_rows$genotype), sample_map$genotype))
+stopifnot(all(startsWith(sample_map$rnaseq_id, paste0("X", sample_map$age_group, "_", sample_map$genotype))))
+message("Sample mapping: ", nrow(sample_map), " matched animals, genotype and age consistent with the metadata")
+```
+
+# 3. One row per gene symbol in the 8-year DE table
+
+```{r rnaseq_fc_per_symbol}
+# When a gene symbol maps to more than one Ensembl ID the copy with the lowest
+# p-value is kept. The same table serves both qPCR comparisons and the
+# gene-level RNA-protein correlation.
+rnaseq_fc_copies <- results_8yo %>%
+  filter(!is.na(gene_symbol), gene_symbol != "", gene_symbol != "NA_symbol") %>%
+  arrange(gene_symbol, pvalue)
+rnaseq_fc <- rnaseq_fc_copies %>%
+  distinct(gene_symbol, .keep_all = TRUE) %>%
+  dplyr::select(gene_symbol, rnaseq_log2FC = log2FoldChange, rnaseq_padj = padj,
+         rnaseq_stat = stat, baseMean)
+message(nrow(rnaseq_fc_copies), " annotated rows, ", nrow(rnaseq_fc), " unique gene symbols")
+
+# For a set of validation genes, list every symbol with more than one Ensembl
+# ID in the DE table and which copy the lowest-p rule kept. The two qPCR chunks
+# print this for their genes.
+duplicate_symbol_copies <- function(symbols) {
+  rnaseq_fc_copies %>%
+    dplyr::filter(gene_symbol %in% symbols) %>%
+    dplyr::group_by(gene_symbol) %>%
+    dplyr::filter(dplyr::n() > 1) %>%
+    dplyr::summarise(n_ensembl_ids     = dplyr::n(),
+                     kept_ensembl_id   = ensembl_gene_id[1],
+                     kept_log2FC       = log2FoldChange[1],
+                     kept_pvalue       = pvalue[1],
+                     other_ensembl_ids = paste(ensembl_gene_id[-1], collapse = ";"),
+                     other_log2FC      = paste(signif(log2FoldChange[-1], 3), collapse = ";"),
+                     .groups = "drop") %>%
+    as.data.frame()
+}
+```
+
+# 4. qPCR vs RNA-seq, 8-year cohort (same animals)
+
+```{r qpcr_8yo}
+## ---- Load qPCR ----
+qpcr_raw <- read_required(file.path(SOURCES_DIR, "240830_meansnoNA.csv"),
+                          reader = read.csv, row.names = 1, stringsAsFactors = FALSE)
+message("8yo qPCR: ", nrow(qpcr_raw), " rows, targets ",
+        paste(sort(unique(qpcr_raw$Target)), collapse = ", "), ", animals ",
+        paste(sort(unique(gsub("-.*", "", qpcr_raw$Sample))), collapse = ", "))
+
+## ---- Gene symbol mapping (qPCR name to RNA-seq gene_symbol) ----
+qpcr_to_rnaseq <- c(
+  "ACTB"    = "ACTB",
+  "ADCY5"   = "ADCY5",
+  "ADORA2A" = "ADORA2A",
+  "Arg1"    = "ARG1",
+  "BOK"     = "BOK",
+  "CAMKV"   = "CAMKV",
+  "D32"     = "PPP1R1B",
+  "DRD1"    = "DRD1",
+  "DRD2"    = "DRD2",
+  "HOMER1"  = "HOMER1",
+  "NeuN"    = "RBFOX3",
+  "Nrg"     = "NRGN",
+  "RELN"    = "RELN",
+  "Rasd1"   = "EXCLUDE",
+  "Rasd2"   = "RASD2",   # no RASD2 gene in the Ensembl pig annotation, dropped below with a warning
+  "S100a4"  = "S100A4",
+  "SLC7A11" = "SLC7A11"
+)
+
+## Every target in the file needs a mapping entry. A mapped symbol absent from the
+## RNA-seq results leaves the comparison, with a warning that names it. RASD2 is
+## the one case: the Ensembl pig annotation (release 116) carries no gene under
+## that symbol or description, so the 8yo comparison has 14 genes, as published.
+rnaseq_symbols <- unique(results_8yo$gene_symbol)
+qpcr_targets   <- unique(qpcr_raw$Target)
+unmapped <- setdiff(qpcr_targets, names(qpcr_to_rnaseq))
+if (length(unmapped)) stop("8yo qPCR targets without a mapping entry: ", paste(unmapped, collapse = ", "))
+not_in_rnaseq <- setdiff(setdiff(unname(qpcr_to_rnaseq[qpcr_targets]), c("EXCLUDE", "ACTB")), rnaseq_symbols)
+if (length(not_in_rnaseq)) warning("8yo qPCR symbols absent from results_8yo, dropped from the comparison: ",
+                                   paste(not_in_rnaseq, collapse = ", "), call. = FALSE, immediate. = TRUE)
+
+## ---- Calculate deltaCt ----
+qpcr_deltaCt <- qpcr_raw %>%
+  mutate(pig_id = gsub("-.*", "", Sample)) %>%
+  group_by(Run, Sample) %>%
+  mutate(
+    actb_cq = meanCq[Target == "ACTB"],
+    DeltaCt = meanCq - actb_cq
+  ) %>%
+  ungroup() %>%
+  filter(Target != "ACTB")
+
+## Map to RNA-seq gene symbols. Targets mapped to EXCLUDE (Rasd1) leave here.
+qpcr_deltaCt$gene_symbol <- qpcr_to_rnaseq[qpcr_deltaCt$Target]
+qpcr_deltaCt <- qpcr_deltaCt %>%
+  filter(gene_symbol != "EXCLUDE", gene_symbol %in% rnaseq_symbols)
+
+## ---- Mean deltaCt per pig per gene ----
+qpcr_pig_means <- qpcr_deltaCt %>%
+  group_by(pig_id, Target, gene_symbol) %>%
+  summarize(mean_DeltaCt = mean(DeltaCt, na.rm = TRUE),
+            n_reps = n(), .groups = "drop")
+
+## ---- Genotype assignment ----
+qpcr_pig_means <- qpcr_pig_means %>%
+  mutate(genotype = case_when(
+    pig_id %in% c("L429", "L572", "L574") ~ "TG",
+    pig_id %in% c("L428", "L496", "L570") ~ "WT",
+    TRUE ~ NA_character_
+  ))
+
+## ---- Calculate group means and ddCt ----
+qpcr_group <- qpcr_pig_means %>%
+  group_by(gene_symbol, Target) %>%
+  summarize(
+    mean_deltaCt_TG = mean(mean_DeltaCt[genotype == "TG"], na.rm = TRUE),
+    mean_deltaCt_WT = mean(mean_DeltaCt[genotype == "WT"], na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    ddCt = mean_deltaCt_TG - mean_deltaCt_WT,
+    qpcr_log2FC = -ddCt  ## negative because higher deltaCt = lower expression
+  )
+
+## ---- Merge with RNA-seq ----
+qpcr_rnaseq_merged <- qpcr_group %>%
+  inner_join(rnaseq_fc, by = "gene_symbol")
+if (nrow(qpcr_rnaseq_merged) != nrow(qpcr_group)) {
+  stop("8yo qPCR genes lost in the merge with results_8yo: ",
+       paste(setdiff(qpcr_group$gene_symbol, qpcr_rnaseq_merged$gene_symbol), collapse = ", "))
+}
+
+## ---- Correlation ----
+cor_test <- cor.test(qpcr_rnaseq_merged$qpcr_log2FC,
+                     qpcr_rnaseq_merged$rnaseq_log2FC,
+                     method = "pearson")
+
+concordance_rate <- mean(sign(qpcr_rnaseq_merged$qpcr_log2FC) ==
+                         sign(qpcr_rnaseq_merged$rnaseq_log2FC)) * 100
+
+message(sprintf("8yo qPCR vs RNA-seq: %d genes, Pearson r = %.3f (p = %.2e), direction concordance %.0f%%",
+                nrow(qpcr_rnaseq_merged), cor_test$estimate, cor_test$p.value, concordance_rate))
+print(qpcr_rnaseq_merged %>%
+        dplyr::transmute(gene_symbol, qpcr_log2FC, rnaseq_log2FC,
+                         concordant = sign(qpcr_log2FC) == sign(rnaseq_log2FC)) %>%
+        as.data.frame())
+
+## Validation genes whose symbol has more than one Ensembl ID in the DE table,
+## and which copy the lowest-p rule kept.
+dup_copies_8yo <- duplicate_symbol_copies(qpcr_rnaseq_merged$gene_symbol)
+message(nrow(dup_copies_8yo), " of ", nrow(qpcr_rnaseq_merged),
+        " 8yo validation genes have more than one Ensembl ID in results_8yo")
+print(dup_copies_8yo)
+
+## ---- Save ----
+qpcr_validation <- list(
+  merged_data = qpcr_rnaseq_merged,
+  pig_level_data = qpcr_pig_means,
+  correlation = list(
+    pearson_r = as.numeric(cor_test$estimate),
+    p_value = cor_test$p.value,
+    n_genes = nrow(qpcr_rnaseq_merged),
+    concordance_pct = concordance_rate
+  ),
+  gene_mapping = qpcr_to_rnaseq
+)
+
+saveRDS(qpcr_validation, file.path(SAVED_OBJECTS, "qpcr_validation_results.rds"))
+message("wrote qpcr_validation_results.rds")
+```
+
+# 5. qPCR vs RNA-seq, 7-year independent cohort
+
+These are different animals (7 years old), not the sequenced 8-year cohort. The
+qPCR log2 fold change (7yo TgHD vs WT) is correlated against the RNA-seq log2
+fold change (8yo TgHD vs WT), which gives biological rather than technical
+replication: different animals, different age, independent RNA isolation. The
+reference gene is ACTB. The plate map lists letters A to L. Letters A, B, C, E,
+G, I and K are TgHD and D, F, H, J and L are WT, but letter I has no wells in
+the 7-year run, so the measured cohort is 6 TgHD and 5 WT. The counts in the
+saved metadata are derived from the data for that reason.
+
+```{r qpcr_7yo}
+## ---- Load 7yo qPCR raw data ----
+qpcr_7yo_raw <- read_required(file.path(BASE_DIR, "2412_12pigs_7yo", "250124_7yo_rawdata_prelim.csv"),
+                              reader = read.csv, header = TRUE, stringsAsFactors = FALSE)
+message("7yo qPCR: ", nrow(qpcr_7yo_raw), " rows, targets ",
+        paste(sort(unique(qpcr_7yo_raw$Target)), collapse = ", "), ", samples ",
+        paste(sort(unique(qpcr_7yo_raw$Sample)), collapse = ", "))
+
+## ---- Gene symbol mapping (7yo qPCR name to RNA-seq gene_symbol) ----
+qpcr_7yo_to_rnaseq <- c(
+  "ACTB"     = "ACTB",
+  "B2M"      = "B2M",
+  "BDNF"     = "BDNF",
+  "Darpp32"  = "PPP1R1B",
+  "Dlg4"     = "DLG4",
+  "Drd1"     = "DRD1",
+  "Drd2"     = "DRD2",
+  "Eno2"     = "ENO2",
+  "G88"      = "EXCLUDE",   ## poor primers
+  "Homer1"   = "HOMER1",
+  "Nefl"     = "NEFL",
+  "NeuN"     = "RBFOX3",
+  "Nrgn"     = "NRGN",
+  "Pdk4"     = "PDK4",
+  "Pdp1"     = "PDP1",
+  "REST"     = "REST",
+  "Rasd2-1"  = "RASD2",
+  "Reln"     = "RELN",
+  "S100a4"   = "S100A4",
+  "Sirt2"    = "SIRT2",
+  "Slc7a11"  = "SLC7A11",
+  "Snap25"   = "SNAP25",
+  "Syn1"     = "SYN1",
+  "Syt4"     = "SYT4"
+)
+
+## Same checks as for the 8yo set: every target mapped, a symbol absent from the
+## RNA-seq results is dropped with a warning that names it.
+rnaseq_symbols   <- unique(results_8yo$gene_symbol)
+qpcr_7yo_targets <- unique(qpcr_7yo_raw$Target)
+unmapped_7yo <- setdiff(qpcr_7yo_targets, names(qpcr_7yo_to_rnaseq))
+if (length(unmapped_7yo)) stop("7yo qPCR targets without a mapping entry: ", paste(unmapped_7yo, collapse = ", "))
+not_in_rnaseq_7yo <- setdiff(setdiff(unname(qpcr_7yo_to_rnaseq[qpcr_7yo_targets]), c("EXCLUDE", "ACTB")), rnaseq_symbols)
+if (length(not_in_rnaseq_7yo)) warning("7yo qPCR symbols absent from results_8yo, dropped from the comparison: ",
+                                       paste(not_in_rnaseq_7yo, collapse = ", "), call. = FALSE, immediate. = TRUE)
+
+## ---- Calculate mean Cq per Run/Target/Sample, then deltaCt ----
+qpcr_7yo_meanCq <- qpcr_7yo_raw %>%
+  group_by(Run, Target, Sample) %>%
+  summarize(meanCq = mean(Cq, na.rm = TRUE), .groups = "drop")
+
+qpcr_7yo_deltaCt <- qpcr_7yo_meanCq %>%
+  group_by(Run, Sample) %>%
+  mutate(
+    actb_cq = meanCq[Target == "ACTB"],
+    DeltaCt = meanCq - actb_cq
+  ) %>%
+  ungroup() %>%
+  filter(Target != "ACTB")
+
+## ---- Extract pig letter and assign genotype ----
+## Letter I is on the plate map but has no wells, so it never appears in the data.
+qpcr_7yo_deltaCt <- qpcr_7yo_deltaCt %>%
+  mutate(
+    pig = gsub("[0-9]+$", "", Sample),
+    genotype = case_when(
+      pig %in% c("A", "B", "C", "E", "G", "I", "K") ~ "TG",
+      pig %in% c("D", "F", "H", "J", "L") ~ "WT",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(DeltaCt), !is.na(genotype))
+
+animals_7yo <- qpcr_7yo_deltaCt %>% dplyr::distinct(pig, genotype) %>% dplyr::arrange(genotype, pig)
+message("7yo animals measured: ", paste(sprintf("%s (%s)", animals_7yo$pig, animals_7yo$genotype), collapse = ", "))
+
+## ---- Map to RNA-seq gene symbols. Targets mapped to EXCLUDE (G88) leave here ----
+qpcr_7yo_deltaCt$gene_symbol <- qpcr_7yo_to_rnaseq[qpcr_7yo_deltaCt$Target]
+qpcr_7yo_deltaCt <- qpcr_7yo_deltaCt %>%
+  filter(!is.na(gene_symbol), gene_symbol != "EXCLUDE", gene_symbol %in% rnaseq_symbols)
+
+## ---- Per-pig mean deltaCt ----
+qpcr_7yo_pig_means <- qpcr_7yo_deltaCt %>%
+  group_by(pig, genotype, Target, gene_symbol) %>%
+  summarize(mean_DeltaCt = mean(DeltaCt, na.rm = TRUE),
+            n_reps = n(), .groups = "drop")
+
+## ---- Group means and ddCt / log2FC ----
+qpcr_7yo_group <- qpcr_7yo_pig_means %>%
+  group_by(gene_symbol, Target) %>%
+  summarize(
+    mean_deltaCt_TG = mean(mean_DeltaCt[genotype == "TG"], na.rm = TRUE),
+    mean_deltaCt_WT = mean(mean_DeltaCt[genotype == "WT"], na.rm = TRUE),
+    n_TG = sum(genotype == "TG"),
+    n_WT = sum(genotype == "WT"),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    ddCt = mean_deltaCt_TG - mean_deltaCt_WT,
+    qpcr_7yo_log2FC = -ddCt  ## negative because higher deltaCt = lower expression
+  )
+
+## ---- Per-gene t-tests (7yo TG vs WT). A failing test stops the script. ----
+qpcr_7yo_ttests <- qpcr_7yo_pig_means %>%
+  group_by(gene_symbol, Target) %>%
+  filter(n_distinct(genotype) == 2) %>%
+  summarize(
+    t_stat = t.test(mean_DeltaCt ~ genotype)$statistic,
+    p_value = t.test(mean_DeltaCt ~ genotype)$p.value,
+    .groups = "drop"
+  )
+
+qpcr_7yo_group <- qpcr_7yo_group %>%
+  left_join(qpcr_7yo_ttests, by = c("gene_symbol", "Target"))
+
+## ---- Merge with 8yo RNA-seq log2FC ----
+qpcr_7yo_rnaseq_merged <- qpcr_7yo_group %>%
+  inner_join(rnaseq_fc, by = "gene_symbol")
+if (nrow(qpcr_7yo_rnaseq_merged) != nrow(qpcr_7yo_group)) {
+  stop("7yo qPCR genes lost in the merge with results_8yo: ",
+       paste(setdiff(qpcr_7yo_group$gene_symbol, qpcr_7yo_rnaseq_merged$gene_symbol), collapse = ", "))
+}
+
+## ---- Correlation ----
+cor_7yo <- cor.test(qpcr_7yo_rnaseq_merged$qpcr_7yo_log2FC,
+                    qpcr_7yo_rnaseq_merged$rnaseq_log2FC,
+                    method = "pearson")
+
+concordance_7yo <- mean(sign(qpcr_7yo_rnaseq_merged$qpcr_7yo_log2FC) ==
+                        sign(qpcr_7yo_rnaseq_merged$rnaseq_log2FC)) * 100
+
+message(sprintf("7yo qPCR vs 8yo RNA-seq: %d genes, Pearson r = %.3f (p = %.2e), direction concordance %.0f%% (%d/%d)",
+                nrow(qpcr_7yo_rnaseq_merged), cor_7yo$estimate, cor_7yo$p.value, concordance_7yo,
+                sum(sign(qpcr_7yo_rnaseq_merged$qpcr_7yo_log2FC) == sign(qpcr_7yo_rnaseq_merged$rnaseq_log2FC)),
+                nrow(qpcr_7yo_rnaseq_merged)))
+print(qpcr_7yo_rnaseq_merged %>%
+        dplyr::transmute(gene_symbol, qpcr_7yo_log2FC, rnaseq_log2FC, qpcr_p = p_value,
+                         concordant = sign(qpcr_7yo_log2FC) == sign(rnaseq_log2FC)) %>%
+        as.data.frame())
+
+## Validation genes whose symbol has more than one Ensembl ID in the DE table.
+dup_copies_7yo <- duplicate_symbol_copies(qpcr_7yo_rnaseq_merged$gene_symbol)
+message(nrow(dup_copies_7yo), " of ", nrow(qpcr_7yo_rnaseq_merged),
+        " 7yo validation genes have more than one Ensembl ID in results_8yo")
+print(dup_copies_7yo)
+
+## ---- Save ----
+qpcr_7yo_validation <- list(
+  merged_data = qpcr_7yo_rnaseq_merged,
+  pig_level_data = qpcr_7yo_pig_means,
+  group_level_data = qpcr_7yo_group,
+  correlation = list(
+    pearson_r = as.numeric(cor_7yo$estimate),
+    p_value = cor_7yo$p.value,
+    n_genes = nrow(qpcr_7yo_rnaseq_merged),
+    concordance_pct = concordance_7yo
+  ),
+  gene_mapping = qpcr_7yo_to_rnaseq,
+  metadata = list(
+    description = "7yo independent cohort qPCR vs 8yo RNA-seq log2FC correlation",
+    ## The animal counts are derived from the data. The plate map lists seven
+    ## TG letters but letter I has no wells, so only 6 TG animals were measured.
+    qpcr_animals = sprintf("%d animals (%d TG + %d WT), 7 years old, NOT sequenced",
+                           dplyr::n_distinct(qpcr_7yo_pig_means$pig),
+                           dplyr::n_distinct(qpcr_7yo_pig_means$pig[qpcr_7yo_pig_means$genotype == "TG"]),
+                           dplyr::n_distinct(qpcr_7yo_pig_means$pig[qpcr_7yo_pig_means$genotype == "WT"])),
+    rnaseq_animals = "6 animals (3 TG + 3 WT), 8 years old",
+    reference_gene = "ACTB"
+  )
+)
+
+saveRDS(qpcr_7yo_validation, file.path(SAVED_OBJECTS, "qpcr_7yo_validation_results.rds"))
+message("wrote qpcr_7yo_validation_results.rds")
+```
+
+# 6. RNA vs protein, gene-level fold change correlation
+
+```{r rna_prot_gene}
+## ---- RNA-seq (8yo TG vs WT), the same one-row-per-symbol table as above ----
+rna_fc <- rnaseq_fc %>%
+  dplyr::select(gene_symbol, rna_log2FC = rnaseq_log2FC, rna_padj = rnaseq_padj, rna_stat = rnaseq_stat)
+
+## ---- Proteomics (old TG vs WT, age-normalized), lowest p-value per symbol ----
+prot_fc <- prot_res_old %>%
+  filter(!is.na(gene_symbol), gene_symbol != "") %>%
+  arrange(gene_symbol, P.Value) %>%
+  distinct(gene_symbol, .keep_all = TRUE) %>%
+  dplyr::select(gene_symbol, prot_logFC = logFC, prot_padj = adj.P.Val, prot_t = t)
+
+## ---- Merge ----
+rna_prot_matched <- inner_join(rna_fc, prot_fc, by = "gene_symbol")
+
+## ---- Correlations ----
+cor_all <- cor.test(rna_prot_matched$rna_log2FC, rna_prot_matched$prot_logFC,
+                    method = "pearson")
+cor_spearman <- cor(rna_prot_matched$rna_log2FC, rna_prot_matched$prot_logFC,
+                    method = "spearman", use = "complete.obs")
+
+## ---- Restrict to RNA DEGs ----
+rna_prot_degs <- rna_prot_matched %>% filter(rna_padj < 0.05)
+if (nrow(rna_prot_degs) <= 10) {
+  stop("Only ", nrow(rna_prot_degs), " RNA DEGs have a protein match, the DEG-restricted correlation needs more than 10")
+}
+cor_degs <- cor(rna_prot_degs$rna_log2FC, rna_prot_degs$prot_logFC,
+                method = "pearson", use = "complete.obs")
+
+## ---- Concordance ----
+sig_either <- rna_prot_matched %>%
+  filter(rna_padj < 0.05 | prot_padj < 0.05)
+if (nrow(sig_either) == 0) stop("No gene significant in either modality, the concordance rate cannot be computed")
+concordance <- sig_either %>%
+  mutate(concordant = sign(rna_log2FC) == sign(prot_logFC))
+concordance_rate_prot <- mean(concordance$concordant) * 100
+
+message(sprintf(paste0("Gene level: %d genes in both modalities, Pearson r = %.3f (p = %.2e), Spearman rho = %.3f. ",
+                       "RNA DEGs only (n = %d): r = %.3f. Direction concordance (significant in at least one): %.1f%% (%d/%d)"),
+                nrow(rna_prot_matched), cor_all$estimate, cor_all$p.value, cor_spearman,
+                nrow(rna_prot_degs), cor_degs,
+                concordance_rate_prot, sum(concordance$concordant), nrow(concordance)))
+
+## ---- Save ----
+rna_prot_genelevel <- list(
+  matched_data = rna_prot_matched,
+  degs_data = rna_prot_degs,
+  correlation = list(
+    pearson_r_all = as.numeric(cor_all$estimate),
+    p_value_all = cor_all$p.value,
+    spearman_rho = cor_spearman,
+    pearson_r_degs = cor_degs,
+    n_matched = nrow(rna_prot_matched),
+    n_degs_matched = nrow(rna_prot_degs),
+    concordance_pct = concordance_rate_prot
+  )
+)
+
+saveRDS(rna_prot_genelevel, file.path(SAVED_OBJECTS, "rna_prot_genelevel_correlation.rds"))
+message("wrote rna_prot_genelevel_correlation.rds")
+```
+
+# 7. RNA vs protein, sample-level correlation in the 12 matched animals
+
+```{r rna_prot_sample}
+## ---- VST counts ----
+vst_data <- vst(dds_all, blind = TRUE)
+vst_counts <- assay(vst_data)
+
+## ---- Gene symbol lookups ----
+## gene_lookup maps ensembl_gene_id to gene_symbol
+rna_gene_symbols <- gene_lookup$gene_symbol[match(rownames(vst_counts), gene_lookup$ensembl_gene_id)]
+prot_gene_symbols <- prot_annotation$gene_symbol[match(rownames(prot_log2), prot_annotation$protein_id)]
+
+## ---- Common genes ----
+valid_rna <- !is.na(rna_gene_symbols) & rna_gene_symbols != "" & rna_gene_symbols != "NA_symbol"
+valid_prot <- !is.na(prot_gene_symbols) & prot_gene_symbols != ""
+common_genes <- intersect(rna_gene_symbols[valid_rna], prot_gene_symbols[valid_prot])
+message("Common genes across modalities: ", length(common_genes))
+
+## ---- Every matched animal must be present in both matrices ----
+missing_rna  <- setdiff(sample_map$rnaseq_id, colnames(vst_counts))
+missing_prot <- setdiff(sample_map$pig_id, colnames(prot_log2))
+if (length(missing_rna))  stop("RNA-seq samples of sample_map missing from dds_all: ", paste(missing_rna, collapse = ", "))
+if (length(missing_prot)) stop("Animals of sample_map missing from the proteomics matrix: ", paste(missing_prot, collapse = ", "))
+
+## ---- Per-animal correlation ----
+## The protein side is rebuilt per animal on purpose: a symbol with two protein
+## rows takes the first row that is not NA in that animal.
+sample_correlations <- data.frame()
+
+for (i in seq_len(nrow(sample_map))) {
+  pid <- sample_map$pig_id[i]
+  rid <- sample_map$rnaseq_id[i]
+
+  ## Get expression vectors
+  rna_expr <- vst_counts[, rid]
+  prot_expr <- prot_log2[, pid]
+
+  ## Build matched data frame by gene symbol
+  rna_df <- data.frame(
+    gene = rna_gene_symbols,
+    rna = rna_expr,
+    stringsAsFactors = FALSE
+  ) %>%
+    filter(gene %in% common_genes, !is.na(gene)) %>%
+    group_by(gene) %>%
+    dplyr::slice(1) %>%  ## take first if duplicates
+    ungroup()
+
+  prot_df <- data.frame(
+    gene = prot_gene_symbols,
+    prot = prot_expr,
+    stringsAsFactors = FALSE
+  ) %>%
+    filter(gene %in% common_genes, !is.na(gene), !is.na(prot)) %>%
+    group_by(gene) %>%
+    dplyr::slice(1) %>%
+    ungroup()
+
+  merged <- inner_join(rna_df, prot_df, by = "gene")
+
+  if (nrow(merged) < 100) {
+    stop("Animal ", pid, ": only ", nrow(merged), " matched genes, the per-animal correlation needs at least 100")
+  }
+
+  r <- cor(merged$rna, merged$prot, method = "pearson", use = "complete.obs")
+
+  sample_correlations <- rbind(sample_correlations, data.frame(
+    pig_id = pid,
+    rnaseq_id = rid,
+    genotype = sample_map$genotype[i],
+    age_group = sample_map$age_group[i],
+    pearson_r = r,
+    n_genes = nrow(merged),
+    stringsAsFactors = FALSE
+  ))
+}
+stopifnot(nrow(sample_correlations) == nrow(sample_map))
+
+message(sprintf("Sample level: %d animals, mean r = %.3f, SD %.3f, range %.3f to %.3f",
+                nrow(sample_correlations),
+                mean(sample_correlations$pearson_r), sd(sample_correlations$pearson_r),
+                min(sample_correlations$pearson_r), max(sample_correlations$pearson_r)))
+print(sample_correlations)
+
+## ---- Save ----
+saveRDS(sample_correlations, file.path(SAVED_OBJECTS, "rna_prot_samplelevel_correlation.rds"))
+message("wrote rna_prot_samplelevel_correlation.rds")
+```
+
+# 8. RNA vs protein, pathway-level NES correlation
+
+```{r nes_correlation}
+## The significant master was built with pvalueCutoff = 0.05, so its result
+## tables hold only pathways with p.adjust <= 0.05. The same filter is applied
+## explicitly when reading it (padj_cutoff), so a master that keeps every tested
+## pathway gives the same "significant in both" set. The ALL master is read
+## without a cutoff.
+NES_PADJ_CUTOFF <- 0.05
+
+## ---- NES table of one gseaResult ----
+nes_df <- function(gsea_obj, label, padj_cutoff = NULL) {
+  if (!inherits(gsea_obj, "gseaResult")) {
+    stop("extract_nes(", label, "): not a gseaResult (class ", class(gsea_obj)[1], ")")
+  }
+  df <- as.data.frame(gsea_obj@result)
+  pathway_col <- if ("Description" %in% names(df)) "Description" else if ("pathway" %in% names(df)) "pathway" else
+    stop("extract_nes(", label, "): no pathway column. Columns: ", paste(names(df), collapse = ", "))
+  out <- df %>%
+    dplyr::select(pathway = !!sym(pathway_col), NES, p.adjust) %>%
+    filter(!is.na(NES))
+  if (!is.null(padj_cutoff)) out <- out %>% filter(p.adjust <= padj_cutoff)
+  out
+}
+
+## ---- NES table of one database entry: a gseaResult (KEGG, Reactome) or a
+##      named list of gseaResults (GO: GO_BP, GO_CC), deduplicated by pathway ----
+extract_nes <- function(obj, label, padj_cutoff = NULL) {
+  if (inherits(obj, "gseaResult")) return(nes_df(obj, label, padj_cutoff))
+  if (is.list(obj) && !is.data.frame(obj)) {
+    sub_results <- lapply(names(obj), function(sub_name) {
+      nes_df(obj[[sub_name]], paste0(label, "/", sub_name), padj_cutoff) %>%
+        mutate(go_category = sub_name)
+    })
+    combined <- bind_rows(sub_results) %>%
+      distinct(pathway, .keep_all = TRUE)  ## deduplicate across GO_BP/GO_CC
+    return(combined %>% dplyr::select(pathway, NES, p.adjust))
+  }
+  stop("extract_nes(", label, "): unrecognised class ", class(obj)[1])
+}
+
+## ---- RNA 8yo vs Prot agenorm old across databases ----
+databases <- c("kegg_pig", "kegg_human", "go_pig", "go_human", "reactome")
+
+nes_results <- list()
+
+for (db in databases) {
+  rna_obj <- gsea_master[[db]]$rnaseq$`8yo`
+  prot_obj <- gsea_master[[db]]$prot_agenorm$old
+  if (is.null(rna_obj))  stop(db, ": no RNA-seq 8yo GSEA result in GSEA_master_results.rds")
+  if (is.null(prot_obj)) stop(db, ": no prot_agenorm old GSEA result in GSEA_master_results.rds")
+
+  rna_nes  <- extract_nes(rna_obj,  label = paste0(db, "/rna"),  padj_cutoff = NES_PADJ_CUTOFF)
+  prot_nes <- extract_nes(prot_obj, label = paste0(db, "/prot"), padj_cutoff = NES_PADJ_CUTOFF)
+
+  merged <- inner_join(rna_nes, prot_nes, by = "pathway", suffix = c("_rna", "_prot"))
+  if (nrow(merged) < 5) {
+    stop(db, ": only ", nrow(merged), " shared pathways after the join, at least 5 are needed")
+  }
+
+  r <- cor(merged$NES_rna, merged$NES_prot, method = "pearson", use = "complete.obs")
+
+  message(sprintf("  %-12s RNA %4d, prot %4d, shared %4d pathways, r = %.3f",
+                  db, nrow(rna_nes), nrow(prot_nes), nrow(merged), r))
+
+  nes_results[[db]] <- list(
+    merged_nes = merged,
+    pearson_r = r,
+    n_pathways = nrow(merged)
+  )
+}
+
+## ---- Pooled across the five databases (kept for reference) ----
+all_nes <- bind_rows(
+  lapply(names(nes_results), function(db) {
+    nes_results[[db]]$merged_nes %>% mutate(database = db)
+  })
+)
+
+## Remove duplicated pathways across databases. The sort keeps the alphabetically
+## first database for a shared name, which is the human copy for kegg and go.
+all_nes_unique <- all_nes %>%
+  arrange(pathway, database) %>%
+  distinct(pathway, .keep_all = TRUE)
+
+r_combined <- cor(all_nes_unique$NES_rna, all_nes_unique$NES_prot,
+                  method = "pearson", use = "complete.obs")
+
+## ---- Human ortholog databases only, significant in both datasets. The
+##      pig-annotation sets add pathways from a second annotation universe and
+##      stay in `combined` only. ----
+nes_human <- all_nes_unique %>%
+  dplyr::filter(database %in% HUMAN_NES_DBS) %>%
+  dplyr::arrange(pathway, database) %>%
+  dplyr::distinct(pathway, .keep_all = TRUE)
+if (nrow(nes_human) == 0) stop("No human ortholog pathways left after the filter, check the database labels")
+r_human <- cor(nes_human$NES_rna, nes_human$NES_prot, method = "pearson", use = "complete.obs")
+p_human <- cor.test(nes_human$NES_rna, nes_human$NES_prot, method = "pearson")$p.value
+
+message(sprintf("Pooled, five databases: r = %.3f (%d unique pathways). Human ortholog sets only: r = %.3f (p = %.2e, %d pathways)",
+                r_combined, nrow(all_nes_unique), r_human, p_human, nrow(nes_human)))
+
+## ---- All pathways tested in both datasets, human ortholog sets ----
+## The significant master holds significant rows only, so the joins above are
+## "significant in both datasets". That selection removes every NES near zero and
+## leaves four corners, which inflates Pearson r. The same join is therefore
+## repeated on the ALL master (every tested pathway), human ortholog databases
+## only, with significance flags, so that the unselected correlation and the sign
+## concordance of the significant set are reported side by side. Supplementary
+## Fig. S4C and Table S11 read combined_all.
+nes_all_list <- list()
+nes_all_counts <- list()
+for (db in HUMAN_NES_DBS) {
+  rna_obj  <- gsea_master_all[[db]]$rnaseq$`8yo`
+  prot_obj <- gsea_master_all[[db]]$prot_agenorm$old
+  if (is.null(rna_obj) || is.null(prot_obj)) {
+    stop(sprintf("%s: RNA 8yo or prot agenorm old slot is NULL in the ALL master", db))
+  }
+  rna_nes  <- extract_nes(rna_obj,  label = paste0(db, "/rna/all"))
+  prot_nes <- extract_nes(prot_obj, label = paste0(db, "/prot/all"))
+  nes_all_list[[db]] <- inner_join(rna_nes, prot_nes, by = "pathway",
+                                   suffix = c("_rna", "_prot")) %>%
+    mutate(database = db)
+  nes_all_counts[[db]] <- data.frame(database = db, rna_tested = nrow(rna_nes),
+                                     prot_tested = nrow(prot_nes),
+                                     tested_in_both = nrow(nes_all_list[[db]]))
+}
+print(bind_rows(nes_all_counts), row.names = FALSE)
+
+all_nes_tested <- bind_rows(nes_all_list) %>%
+  arrange(pathway, database) %>%
+  distinct(pathway, .keep_all = TRUE) %>%
+  mutate(sig_rna   = !is.na(p.adjust_rna)  & p.adjust_rna  < 0.05,
+         sig_prot  = !is.na(p.adjust_prot) & p.adjust_prot < 0.05,
+         sig_both  = sig_rna & sig_prot,
+         same_sign = sign(NES_rna) == sign(NES_prot)) %>%
+  dplyr::select(pathway, database, NES_rna, p.adjust_rna, NES_prot, p.adjust_prot,
+                sig_rna, sig_prot, sig_both, same_sign)
+if (anyNA(all_nes_tested$NES_rna) || anyNA(all_nes_tested$NES_prot)) stop("NA NES in the all-tested join")
+
+ct_all   <- cor.test(all_nes_tested$NES_rna, all_nes_tested$NES_prot, method = "pearson")
+rho_all  <- cor(all_nes_tested$NES_rna, all_nes_tested$NES_prot, method = "spearman")
+nes_both <- all_nes_tested %>% filter(sig_both)
+if (nrow(nes_both) == 0) stop("no pathway significant in both datasets in the ALL master, check the p.adjust columns")
+ct_both  <- cor.test(nes_both$NES_rna, nes_both$NES_prot, method = "pearson")
+rho_both <- cor(nes_both$NES_rna, nes_both$NES_prot, method = "spearman")
+
+.subset_row <- function(label, d, with_cor = FALSE) {
+  tibble(set = label, n_pathways = nrow(d), n_same_sign = sum(d$same_sign),
+         pct_same_sign = 100 * sum(d$same_sign) / nrow(d),
+         pearson_r    = if (with_cor) unname(cor.test(d$NES_rna, d$NES_prot)$estimate) else NA_real_,
+         pearson_p    = if (with_cor) cor.test(d$NES_rna, d$NES_prot)$p.value else NA_real_,
+         spearman_rho = if (with_cor) cor(d$NES_rna, d$NES_prot, method = "spearman") else NA_real_)
+}
+nes_all_summary <- bind_rows(
+  .subset_row("all pathways tested in both datasets", all_nes_tested, with_cor = TRUE),
+  .subset_row("significant in both datasets (FDR < 0.05)", nes_both, with_cor = TRUE),
+  .subset_row("significant in at least one dataset", all_nes_tested %>% filter(sig_rna | sig_prot), with_cor = TRUE),
+  .subset_row("significant in RNA-seq only", all_nes_tested %>% filter(sig_rna & !sig_prot)),
+  .subset_row("significant in proteome only", all_nes_tested %>% filter(!sig_rna & sig_prot)),
+  .subset_row("significant in neither", all_nes_tested %>% filter(!sig_rna & !sig_prot))
+) %>% mutate(databases = paste(HUMAN_NES_DBS, collapse = ", "),
+             source = "GSEA_master_results_ALL.rds, RNA-seq 8yo vs proteome age-normalised 7 to 8y, unique pathway names")
+
+print(as.data.frame(nes_all_summary %>% dplyr::select(-databases, -source) %>%
+                      mutate(across(where(is.numeric), ~ round(.x, 3)))), row.names = FALSE)
+
+## The significant-in-both count must reproduce the human-only join of the
+## significant master. A mismatch means the two masters disagree, which is a
+## data problem to look at, not a reason to stop, so it stays a warning.
+sig_only_human <- bind_rows(lapply(intersect(HUMAN_NES_DBS, names(nes_results)), function(db) {
+  nes_results[[db]]$merged_nes %>% mutate(database = db)
+})) %>% arrange(pathway, database) %>% distinct(pathway, .keep_all = TRUE)
+if (nrow(nes_both) != nrow(sig_only_human)) {
+  warning(sprintf("significant-in-both from the ALL master: %d pathways, human-only join of the significant master: %d. The two masters disagree, check before using the numbers.",
+                  nrow(nes_both), nrow(sig_only_human)))
+}
+message(sprintf(paste0("All tested (human ortholog sets): %d pathways, Pearson r = %.3f (p = %.2e), Spearman rho = %.3f. ",
+                       "Significant in both: %d pathways (%d same sign), r = %.3f (p = %.2e), rho = %.3f. ",
+                       "Check: human-only join of the significant master %d pathways, combined_human %d pathways"),
+                nrow(all_nes_tested), unname(ct_all$estimate), ct_all$p.value, rho_all,
+                nrow(nes_both), sum(nes_both$same_sign), unname(ct_both$estimate), ct_both$p.value, rho_both,
+                nrow(sig_only_human), nrow(nes_human)))
+
+## ---- Save ----
+pathway_nes_correlation <- list(
+  per_database = nes_results,
+  combined = list(
+    data = all_nes_unique,
+    pearson_r = r_combined,
+    n_pathways = nrow(all_nes_unique)
+  ),
+  combined_all = list(
+    data = all_nes_tested,
+    summary = nes_all_summary,
+    pearson_r = unname(ct_all$estimate), p_value = ct_all$p.value, spearman_rho = rho_all,
+    n_pathways = nrow(all_nes_tested),
+    n_sig_both = nrow(nes_both), n_sig_both_same_sign = sum(nes_both$same_sign),
+    pearson_r_sig_both = unname(ct_both$estimate), p_value_sig_both = ct_both$p.value,
+    spearman_rho_sig_both = rho_both,
+    databases = HUMAN_NES_DBS, source = basename(all_master_path)
+  ),
+  combined_human = list(
+    data = nes_human,
+    pearson_r = r_human,
+    p_value = p_human,
+    n_pathways = nrow(nes_human),
+    databases = HUMAN_NES_DBS
+  )
+)
+
+saveRDS(pathway_nes_correlation, file.path(SAVED_OBJECTS, "rna_prot_pathway_nes_correlation.rds"))
+message("wrote rna_prot_pathway_nes_correlation.rds")
+```
+
+# 9. Export the validation tables (CSV)
+
+Every number quoted in the manuscript is traceable to one of these files. The
+supplementary tables script reads them for Table S11.
+
+```{r export_csv}
+RESULTS_DIR <- file.path(BASE_DIR, "results")
+if (!dir.exists(RESULTS_DIR)) dir.create(RESULTS_DIR, recursive = TRUE)
+
+## ---- qPCR vs RNA-seq (8yo, same animals) ----
+write_csv(qpcr_validation$merged_data,
+          file.path(RESULTS_DIR, "supp_table_qPCR_8yo_vs_RNAseq.csv"))
+
+## ---- qPCR vs RNA-seq (7yo independent cohort) ----
+write_csv(qpcr_7yo_validation$merged_data,
+          file.path(RESULTS_DIR, "supp_table_qPCR_7yo_vs_RNAseq.csv"))
+
+## ---- Gene-level RNA vs protein log2FC ----
+write_csv(rna_prot_genelevel$matched_data,
+          file.path(RESULTS_DIR, "supp_table_gene_level_RNA_vs_protein_FC.csv"))
+
+## ---- Per-animal sample-level RNA-protein correlation ----
+write_csv(sample_correlations,
+          file.path(RESULTS_DIR, "supp_table_per_animal_RNA_protein_correlation.csv"))
+
+## ---- Pathway-level NES correlation (per pathway, pooled five databases) ----
+nes_export <- pathway_nes_correlation$combined$data %>%
+  dplyr::select(pathway, database, NES_rna, NES_prot) %>%
+  arrange(database, pathway)
+write_csv(nes_export,
+          file.path(RESULTS_DIR, "supp_table_pathway_NES_RNA_vs_protein.csv"))
+
+## ---- NES per-database summary (pooled five databases) ----
+nes_summary <- data.frame(
+  database = names(pathway_nes_correlation$per_database),
+  pearson_r = sapply(pathway_nes_correlation$per_database, function(x) x$pearson_r),
+  n_pathways = sapply(pathway_nes_correlation$per_database, function(x) x$n_pathways),
+  stringsAsFactors = FALSE
+)
+nes_summary <- rbind(nes_summary, data.frame(
+  database = "COMBINED (unique)",
+  pearson_r = pathway_nes_correlation$combined$pearson_r,
+  n_pathways = pathway_nes_correlation$combined$n_pathways
+))
+write_csv(nes_summary,
+          file.path(RESULTS_DIR, "supp_table_NES_correlation_summary.csv"))
+
+## ---- All pathways tested in both datasets (human ortholog sets), per pathway
+##      and the six-row summary. Fig. S4C and Table S11 read these. ----
+write_csv(pathway_nes_correlation$combined_all$data,
+          file.path(RESULTS_DIR, "supp_table_pathway_NES_all_tested_RNA_vs_protein.csv"))
+write_csv(pathway_nes_correlation$combined_all$summary,
+          file.path(RESULTS_DIR, "supp_table_NES_all_tested_summary.csv"))
+
+written <- data.frame(
+  file = c("supp_table_qPCR_8yo_vs_RNAseq.csv", "supp_table_qPCR_7yo_vs_RNAseq.csv",
+           "supp_table_gene_level_RNA_vs_protein_FC.csv",
+           "supp_table_per_animal_RNA_protein_correlation.csv",
+           "supp_table_pathway_NES_RNA_vs_protein.csv", "supp_table_NES_correlation_summary.csv",
+           "supp_table_pathway_NES_all_tested_RNA_vs_protein.csv", "supp_table_NES_all_tested_summary.csv"),
+  rows = c(nrow(qpcr_validation$merged_data), nrow(qpcr_7yo_validation$merged_data),
+           nrow(rna_prot_genelevel$matched_data), nrow(sample_correlations),
+           nrow(nes_export), nrow(nes_summary),
+           nrow(pathway_nes_correlation$combined_all$data), nrow(pathway_nes_correlation$combined_all$summary)),
+  stringsAsFactors = FALSE
+)
+message(sprintf("Wrote %d files to %s. All-tested NES: %d pathways, r = %.3f, %d significant in both, %d same sign",
+                nrow(written), RESULTS_DIR,
+                pathway_nes_correlation$combined_all$n_pathways,
+                pathway_nes_correlation$combined_all$pearson_r,
+                pathway_nes_correlation$combined_all$n_sig_both,
+                pathway_nes_correlation$combined_all$n_sig_both_same_sign))
+print(written)
+```
+
+# 10. Session info
+
+```{r session}
+sessionInfo()
+```
